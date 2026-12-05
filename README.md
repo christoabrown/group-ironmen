@@ -64,3 +64,27 @@ Once it's running, the backend should be available on port 8080 and the frontend
 ## Without Docker
 
 To be filled...
+
+## Telemetry (optional)
+
+The backend can export traces, metrics and logs over OTLP/HTTP to any OpenTelemetry backend
+(e.g. [OpenObserve](https://openobserve.ai)). It is off by default; enable it in `server/config.toml`:
+
+```toml
+[telemetry]
+enabled = true
+endpoint = "http://127.0.0.1:5080/api/default"   # /v1/{traces,metrics,logs} is appended
+authorization = "Basic <base64 of user:ingestion-token>"
+trace_sample_ratio = 0.01   # fraction of requests traced (0 = no traces); metrics always count every request
+# metrics_interval_secs = 30
+# log_level = "Info"        # level of the server's own logs to export ([logger] still controls stderr)
+# logs_stream = "groupironmen" # OpenObserve stream for logs; "" sends no stream-name header
+# service_name = "group-ironmen-server"
+```
+
+Background jobs (GE price refresh, skill aggregation) are traced on every run whenever
+`trace_sample_ratio` is above 0.
+
+A per-request access log (method, path, status, duration, user agent) is available on stderr at
+DEBUG level, independent of telemetry. It is off by default; enable it with
+`RUST_LOG=warn,server::access=debug`.

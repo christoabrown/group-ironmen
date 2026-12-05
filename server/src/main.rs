@@ -3,11 +3,14 @@ use server::authed;
 use server::config::Config;
 use server::db;
 use server::models;
+use server::telemetry;
 use server::unauthed;
 use server::update_batcher;
 
 use actix_cors::Cors;
 use actix_web::{http::header, middleware, web, App, HttpServer};
+use deadpool_postgres::Pool;
+use opentelemetry::KeyValue;
 use tokio::sync::mpsc;
 use tokio_postgres::NoTls;
 
@@ -19,10 +22,9 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let config = Config::from_env().unwrap();
+    // Flushes buffered spans/metrics/logs when dropped, on every return path.
+    let _telemetry = telemetry::init(&config);
     let pool = config.pg.create_pool(None, NoTls).unwrap();
-    env_logger::init_from_env(
-        env_logger::Env::new().default_filter_or(config.logger.level.to_string()),
-    );
 
     let mut client = pool.get().await.unwrap();
     db::update_schema(&mut client).await.unwrap();
@@ -31,11 +33,19 @@ async fn main() -> std::io::Result<()> {
     unauthed::start_skills_aggregator(pool.clone());
 
     let update_batcher_pool = config.pg.create_pool(None, NoTls).unwrap();
+    let auth_cache = std::sync::Arc::new(server::auth_middleware::AuthenticationCache::new());
     let (tx, rx) = mpsc::channel::<models::GroupMember>(10000);
+    register_gauges(
+        [
+            ("api", pool.clone()),
+            ("update_batcher", update_batcher_pool.clone()),
+        ],
+        &tx,
+        auth_cache.clone(),
+    );
     tokio::spawn(async move {
         update_batcher::background_worker(update_batcher_pool, rx, None).await;
     });
-    let auth_cache = std::sync::Arc::new(server::auth_middleware::AuthenticationCache::new());
 
     HttpServer::new(move || {
         let unauthed_scope = web::scope("/api")
@@ -66,11 +76,9 @@ async fn main() -> std::io::Result<()> {
             ])
             .max_age(3600);
         App::new()
-            .wrap(middleware::Logger::new(
-                "\"%r\" %s %b \"%{User-Agent}i\" %D",
-            ))
             .wrap(middleware::Compress::default())
             .wrap(cors)
+            .wrap(middleware::from_fn(telemetry::http_middleware))
             .app_data(web::PayloadConfig::new(100000))
             .app_data(json_config)
             .app_data(web::Data::new(pool.clone()))
@@ -82,4 +90,64 @@ async fn main() -> std::io::Result<()> {
     .bind(("0.0.0.0", 8080))?
     .run()
     .await
+}
+
+/// Observable gauges, read by the metrics exporter on each collection
+/// interval rather than on the request path.
+fn register_gauges(
+    pools: [(&'static str, Pool); 2],
+    tx: &mpsc::Sender<models::GroupMember>,
+    auth_cache: std::sync::Arc<server::auth_middleware::AuthenticationCache>,
+) {
+    let meter = telemetry::meter();
+
+    let conn_pools = pools.clone();
+    meter
+        .i64_observable_gauge("db.client.connection.count")
+        .with_description("Postgres pool connections by state")
+        .with_callback(move |obs| {
+            for (name, pool) in &conn_pools {
+                let status = pool.status();
+                let idle = status.available as i64;
+                let used = status.size as i64 - idle;
+                obs.observe(
+                    used,
+                    &[KeyValue::new("pool", *name), KeyValue::new("state", "used")],
+                );
+                obs.observe(
+                    idle,
+                    &[KeyValue::new("pool", *name), KeyValue::new("state", "idle")],
+                );
+            }
+        })
+        .build();
+    meter
+        .i64_observable_gauge("db.client.connection.pending_requests")
+        .with_description("Tasks waiting for a Postgres pool connection")
+        .with_callback(move |obs| {
+            for (name, pool) in &pools {
+                obs.observe(
+                    pool.status().waiting as i64,
+                    &[KeyValue::new("pool", *name)],
+                );
+            }
+        })
+        .build();
+
+    let weak_tx = tx.downgrade();
+    meter
+        .i64_observable_gauge("gim.update_batcher.queue.depth")
+        .with_description("Member updates waiting in the batcher channel")
+        .with_callback(move |obs| {
+            if let Some(tx) = weak_tx.upgrade() {
+                obs.observe((tx.max_capacity() - tx.capacity()) as i64, &[]);
+            }
+        })
+        .build();
+
+    meter
+        .i64_observable_gauge("gim.auth_cache.entries")
+        .with_description("Entries in the authentication cache")
+        .with_callback(move |obs| obs.observe(auth_cache.entry_count() as i64, &[]))
+        .build();
 }

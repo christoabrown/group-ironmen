@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::db;
 use crate::error::ApiError;
 use crate::models::{CaptchaVerifyResponse, CreateGroup, GEPrices, WikiGEPrices};
+use crate::telemetry;
 use crate::validators::valid_name;
 use actix_web::{get, post, web, Error, HttpResponse};
 use arc_swap::{ArcSwap, ArcSwapAny};
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::{task, time};
+use tracing::Instrument;
 
 static GE_PRICES: LazyLock<ArcSwapAny<Arc<String>>> =
     LazyLock::new(|| ArcSwap::from(Arc::new(String::default())));
@@ -59,14 +61,22 @@ pub fn start_ge_updater() {
 
         loop {
             interval.tick().await;
-            log::info!("Fetching latest ge prices");
-
-            match update_ge_prices().await {
-                Ok(_) => (),
-                Err(err) => {
-                    log::error!("Failed to fetch latest ge prices: {}", err);
-                }
+            // Background jobs run a few dozen times a day, so each run is
+            // traced whenever tracing is on, rather than head-sampled.
+            async {
+                tracing::info!("Fetching latest ge prices");
+                telemetry::run_job(
+                    "ge_prices",
+                    "Failed to fetch latest ge prices",
+                    update_ge_prices(),
+                )
+                .await;
             }
+            .instrument(crate::root_span!(
+                telemetry::tracing_enabled(),
+                "job.ge_prices"
+            ))
+            .await;
         }
     });
 }
@@ -77,30 +87,38 @@ pub fn start_skills_aggregator(db_pool: Pool) {
 
         loop {
             interval.tick().await;
-            log::info!("Running skill aggregator");
-
-            match db_pool.get().await {
-                Ok(mut client) => {
-                    match db::aggregate_skills(&mut client).await {
-                        Ok(_) => (),
-                        Err(err) => {
-                            log::error!("Failed to aggregate skills: {}", err);
-                        }
-                    }
-
-                    match db::apply_skills_retention(&mut client).await {
-                        Ok(_) => (),
-                        Err(err) => {
-                            log::error!("Failed to apply skills retention: {}", err);
-                        }
-                    }
-                }
-                Err(err) => {
-                    log::error!("Failed to get db client: {}", err);
-                }
-            }
+            run_skills_jobs(&db_pool)
+                .instrument(crate::root_span!(
+                    telemetry::tracing_enabled(),
+                    "job.skills"
+                ))
+                .await;
         }
     });
+}
+
+async fn run_skills_jobs(db_pool: &Pool) {
+    tracing::info!("Running skill aggregator");
+    let mut client = match db_pool.get().await {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to get db client");
+            return;
+        }
+    };
+
+    telemetry::run_job(
+        "skills_aggregate",
+        "Failed to aggregate skills",
+        db::aggregate_skills(&mut client),
+    )
+    .await;
+    telemetry::run_job(
+        "skills_retention",
+        "Failed to apply skills retention",
+        db::apply_skills_retention(&mut client),
+    )
+    .await;
 }
 
 #[get("/ge-prices")]

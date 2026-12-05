@@ -9,6 +9,7 @@ use futures_util::{
     future::{ready, LocalBoxFuture, Ready},
     FutureExt,
 };
+use opentelemetry::KeyValue;
 use std::{
     collections::HashMap,
     rc::Rc,
@@ -50,17 +51,32 @@ impl AuthenticationCache {
         }
     }
 
+    pub fn entry_count(&self) -> usize {
+        self.inner
+            .read()
+            .map(|inner| inner.entries.len())
+            .unwrap_or(0)
+    }
+
     fn get(&self, group_name: &str, token_hash: &str) -> Option<i64> {
         let inner = self.inner.read().ok()?;
         let key = AuthenticationCacheKey {
             group_name: group_name.to_owned(),
             token_hash: token_hash.to_owned(),
         };
-        inner
+        let group_id = inner
             .entries
             .get(&key)
             .filter(|entry| entry.expires_at > Instant::now())
-            .map(|entry| entry.group_id)
+            .map(|entry| entry.group_id);
+        crate::telemetry::metrics().auth_cache_lookups.add(
+            1,
+            &[KeyValue::new(
+                "result",
+                if group_id.is_some() { "hit" } else { "miss" },
+            )],
+        );
+        group_id
     }
 
     fn insert(&self, group_name: &str, token_hash: String, group_id: i64) {

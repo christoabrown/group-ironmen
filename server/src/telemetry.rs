@@ -1,0 +1,722 @@
+//! Logging, tracing and metrics.
+//!
+//! * Logs always go to stderr (filtered by `[logger] level`, overridable with
+//!   `RUST_LOG`).
+//! * When `[telemetry] enabled = true`, spans, metrics and logs are also
+//!   exported over OTLP/HTTP (e.g. to OpenObserve). Every exporter batches on
+//!   its own background thread, so request handlers never wait on export.
+//! * Requests and update-batcher flushes are head-sampled
+//!   (`trace_sample_ratio`) *before* any span is created: an unsampled request
+//!   creates no spans at all (child spans are made with [`child_span!`](crate::child_span!),
+//!   which checks for a sampled trace first, and stderr only sees events), so
+//!   its only telemetry cost is the metric updates. Metrics count every
+//!   request regardless of sampling.
+//! * The two background jobs run a few dozen times a day, so they are traced
+//!   on every run whenever tracing is on (`trace_sample_ratio > 0`).
+//! * A per-request access log is available at DEBUG under the `server::access`
+//!   target (e.g. `RUST_LOG=warn,server::access=debug`). It is off by default
+//!   and costs nothing unless enabled.
+
+use crate::config::{Config, TelemetryConfig};
+use actix_web::{
+    body::MessageBody,
+    dev::{ServiceRequest, ServiceResponse},
+    middleware::Next,
+    Error,
+};
+use opentelemetry::{
+    global,
+    metrics::{Counter, Histogram, Meter, UpDownCounter},
+    trace::{TraceContextExt as _, TracerProvider as _},
+    KeyValue,
+};
+use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::{
+    logs::SdkLoggerProvider,
+    metrics::{PeriodicReader, SdkMeterProvider},
+    trace::{Sampler, SdkTracerProvider},
+    Resource,
+};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    hash::{BuildHasher, RandomState},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock,
+    },
+    time::{Duration, Instant},
+};
+use tracing::{field::Empty, Instrument, Level};
+use tracing_subscriber::{
+    filter::{dynamic_filter_fn, filter_fn, EnvFilter, FilterExt, LevelFilter, Targets},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+    Layer,
+};
+
+const SCOPE: &str = "group-ironmen";
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Crates whose events must never be exported over OTLP: they run inside the
+/// exporter itself, so exporting them would feed back into the pipeline.
+const EXPORTER_TARGETS: [&str; 6] = [
+    "opentelemetry",
+    "opentelemetry_sdk",
+    "opentelemetry_otlp",
+    "opentelemetry_http",
+    "reqwest",
+    "hyper_util",
+];
+
+/// Target of spans that may start a trace; create them with [`root_span!`](crate::root_span!).
+/// Every other span is exported only if it is created inside one of these.
+pub const ROOT_TARGET: &str = "server::root";
+
+/// A root span (see [`ROOT_TARGET`]) if `$enabled`, else a disabled span.
+/// Pass [`should_sample()`] for head-sampled work, or [`tracing_enabled()`]
+/// for rare work that is traced on every run.
+#[macro_export]
+macro_rules! root_span {
+    ($enabled:expr, $name:literal $($fields:tt)*) => {
+        if $enabled {
+            ::tracing::info_span!(target: $crate::telemetry::ROOT_TARGET, $name $($fields)*)
+        } else {
+            ::tracing::Span::none()
+        }
+    };
+}
+
+/// A child span, created only inside a sampled trace (see [`in_trace`]);
+/// otherwise a disabled span. Use this instead of `#[tracing::instrument]`
+/// so unsampled requests create no spans at all: a per-layer filter cannot
+/// reliably stop the registry from building a span once its callsite is
+/// dynamic, so the decision has to be made before the span is created.
+#[macro_export]
+macro_rules! child_span {
+    ($name:literal $($fields:tt)*) => {
+        if $crate::telemetry::in_trace() {
+            ::tracing::info_span!($name $($fields)*)
+        } else {
+            ::tracing::Span::none()
+        }
+    };
+}
+
+/// A [`child_span!`](crate::child_span!) for one database call, tagged as a
+/// PostgreSQL client span.
+#[macro_export]
+macro_rules! db_span {
+    ($name:literal) => {
+        $crate::child_span!($name, otel.kind = "client", db.system.name = "postgresql")
+    };
+}
+
+/// Whether we are inside a sampled trace: the trace layer attaches an active
+/// OpenTelemetry span context while a sampled span is entered. Checking that
+/// (rather than "is any tracing span current") stays correct even if another
+/// layer creates spans of its own. One thread-local read, no allocation.
+#[inline]
+pub fn in_trace() -> bool {
+    opentelemetry::Context::map_current(|cx| cx.has_active_span())
+}
+
+/// `trace_sample_ratio` scaled to `u64::MAX`; 0 = tracing off.
+static SAMPLE_THRESHOLD: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static RNG: Cell<u64> = Cell::new(RandomState::new().hash_one(0u64) | 1);
+}
+
+/// Target of the opt-in per-request access log.
+pub const ACCESS_LOG_TARGET: &str = "server::access";
+
+/// Set the head-sampling ratio (0.0 disables tracing). Called by [`init`].
+fn set_sample_ratio(ratio: f64) {
+    let ratio = if ratio.is_nan() {
+        0.0
+    } else {
+        ratio.clamp(0.0, 1.0)
+    };
+    let threshold = if ratio >= 1.0 {
+        u64::MAX
+    } else {
+        (ratio * u64::MAX as f64) as u64
+    };
+    SAMPLE_THRESHOLD.store(threshold, Ordering::Relaxed);
+}
+
+/// Whether trace export is on at all (`trace_sample_ratio > 0`). Used for
+/// rare work that is traced on every run, such as the background jobs.
+#[inline]
+pub fn tracing_enabled() -> bool {
+    SAMPLE_THRESHOLD.load(Ordering::Relaxed) != 0
+}
+
+/// Head-sampling decision for a new trace. A few nanoseconds: one atomic load
+/// plus a thread-local xorshift.
+#[inline]
+pub fn should_sample() -> bool {
+    let threshold = SAMPLE_THRESHOLD.load(Ordering::Relaxed);
+    if threshold == 0 {
+        return false;
+    }
+    if threshold == u64::MAX {
+        return true;
+    }
+    RNG.with(|rng| {
+        let mut x = rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rng.set(x);
+        x < threshold
+    })
+}
+
+/// Holds the OTLP providers. Dropping it flushes and stops every exporter,
+/// so buffered telemetry is delivered on every exit path of `main`, including
+/// early returns with an error.
+#[derive(Default)]
+pub struct Telemetry {
+    tracer_provider: Option<SdkTracerProvider>,
+    meter_provider: Option<SdkMeterProvider>,
+    logger_provider: Option<SdkLoggerProvider>,
+}
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        // Stop creating spans for anything still running while we flush.
+        set_sample_ratio(0.0);
+        if let Some(p) = self.tracer_provider.take() {
+            let _ = p.shutdown();
+        }
+        if let Some(p) = self.meter_provider.take() {
+            let _ = p.shutdown();
+        }
+        if let Some(p) = self.logger_provider.take() {
+            let _ = p.shutdown();
+        }
+    }
+}
+
+/// Install the global tracing subscriber (and, if enabled, OTLP exporters).
+/// Must run before anything touches [`metrics()`], otherwise instruments bind
+/// to the no-op meter provider.
+pub fn init(config: &Config) -> Telemetry {
+    let stderr_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::default().add_directive(config.logger.level.as_level().into())
+    });
+    // Events only: stderr never needs spans, so instrumented functions
+    // create none unless a sampled trace wants them.
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_filter(stderr_filter.and(events_only()));
+
+    let tc = &config.telemetry;
+    if !tc.enabled {
+        tracing_subscriber::registry().with(stderr_layer).init();
+        return Telemetry::default();
+    }
+
+    let resource = Resource::builder()
+        .with_service_name(tc.service_name.clone())
+        .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
+        .build();
+
+    let tracer_provider = build_tracer_provider(tc, resource.clone());
+    let meter_provider = build_meter_provider(tc, resource.clone());
+    let logger_provider = build_logger_provider(tc, resource);
+
+    let mut log_targets = Targets::new()
+        .with_target("server", tc.log_level.as_level())
+        .with_default(Level::WARN);
+    for target in EXPORTER_TARGETS {
+        log_targets = log_targets.with_target(target, LevelFilter::OFF);
+    }
+    // Only this crate's spans, and only roots or spans under a (sampled) root.
+    // Events are exported as logs, not duplicated as span events.
+    // The callsite filter and level hint keep every other callsite (all
+    // events, other crates, DEBUG/TRACE) statically disabled for this layer;
+    // without them tracing re-checks every callsite at runtime and lifts the
+    // global (and `log`) max level to TRACE.
+    // Safety net: child spans are already gated by `child_span!`, but a span
+    // created any other way outside a trace must not become its own root.
+    let trace_filter = dynamic_filter_fn(|meta, cx| {
+        meta.is_span() && (meta.target() == ROOT_TARGET || cx.lookup_current().is_some())
+    })
+    .with_callsite_filter(|meta| {
+        if is_exportable_span(meta) {
+            // Root/parent checks need the current span, so ask per span.
+            tracing::subscriber::Interest::sometimes()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    })
+    .with_max_level_hint(LevelFilter::INFO);
+
+    let trace_layer = tracer_provider.as_ref().map(|provider| {
+        tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer(SCOPE))
+            .with_location(false)
+            .with_threads(false)
+            .with_level(false)
+            .with_target(false)
+            .with_tracked_inactivity(false)
+            .with_filter(trace_filter)
+    });
+    // Events only: a `Targets` filter would also enable every `server` span at
+    // INFO, forcing the registry to build db.*/update_batcher.* spans for
+    // unsampled requests even though nothing exports them. Log/trace
+    // correlation does not need spans here; it reads the OTel context that
+    // the trace layer attaches for sampled spans.
+    let log_filter = log_targets.and(events_only());
+    let log_layer = logger_provider.as_ref().map(|provider| {
+        opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(provider)
+            .with_filter(log_filter)
+    });
+
+    tracing_subscriber::registry()
+        .with(stderr_layer)
+        .with(trace_layer)
+        .with(log_layer)
+        .init();
+
+    if let Some(provider) = &meter_provider {
+        global::set_meter_provider(provider.clone());
+    }
+    if tracer_provider.is_some() {
+        set_sample_ratio(tc.trace_sample_ratio);
+    }
+
+    tracing::info!(
+        endpoint = %tc.endpoint,
+        sample_ratio = tc.trace_sample_ratio,
+        "telemetry export enabled"
+    );
+
+    Telemetry {
+        tracer_provider,
+        meter_provider,
+        logger_provider,
+    }
+}
+
+/// Per-layer filter that passes events and rejects spans. Combine it with a
+/// level filter via `and`: its TRACE hint means "no level limit of its own",
+/// so the combined hint is the other filter's; without it `and` reports no
+/// hint, lifting the global max level back to TRACE.
+fn events_only<S>() -> impl tracing_subscriber::layer::Filter<S> {
+    filter_fn(|meta| meta.is_event()).with_max_level_hint(LevelFilter::TRACE)
+}
+
+/// Callsites the trace layer may ever export: this crate's INFO-or-higher spans.
+fn is_exportable_span(meta: &tracing::Metadata<'_>) -> bool {
+    meta.is_span() && meta.target().starts_with("server") && *meta.level() <= Level::INFO
+}
+
+fn headers(tc: &TelemetryConfig) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    if let Some(auth) = &tc.authorization {
+        headers.insert("Authorization".to_owned(), auth.clone());
+    }
+    headers
+}
+
+fn signal_endpoint(tc: &TelemetryConfig, signal: &str) -> String {
+    format!("{}/v1/{}", tc.endpoint.trim_end_matches('/'), signal)
+}
+
+fn build_tracer_provider(tc: &TelemetryConfig, resource: Resource) -> Option<SdkTracerProvider> {
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(signal_endpoint(tc, "traces"))
+        .with_headers(headers(tc))
+        .with_timeout(EXPORT_TIMEOUT)
+        .build()
+        .inspect_err(|e| eprintln!("failed to build OTLP span exporter: {e}"))
+        .ok()?;
+    Some(
+        SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            // Sampling already happened in `should_sample` before the root span
+            // was created; anything that reaches the SDK is kept.
+            .with_sampler(Sampler::AlwaysOn)
+            .with_resource(resource)
+            .build(),
+    )
+}
+
+fn build_meter_provider(tc: &TelemetryConfig, resource: Resource) -> Option<SdkMeterProvider> {
+    let exporter = opentelemetry_otlp::MetricExporter::builder()
+        .with_http()
+        .with_endpoint(signal_endpoint(tc, "metrics"))
+        .with_headers(headers(tc))
+        .with_timeout(EXPORT_TIMEOUT)
+        .build()
+        .inspect_err(|e| eprintln!("failed to build OTLP metric exporter: {e}"))
+        .ok()?;
+    let reader = PeriodicReader::builder(exporter)
+        .with_interval(Duration::from_secs(tc.metrics_interval_secs.max(5)))
+        .build();
+    Some(
+        SdkMeterProvider::builder()
+            .with_reader(reader)
+            .with_resource(resource)
+            .build(),
+    )
+}
+
+/// Headers for the log exporter. OpenObserve routes OTLP logs to the
+/// `stream-name` stream (other backends ignore it); an empty `logs_stream`
+/// sends no such header.
+fn log_headers(tc: &TelemetryConfig) -> HashMap<String, String> {
+    let mut headers = headers(tc);
+    if !tc.logs_stream.is_empty() {
+        headers.insert("stream-name".to_owned(), tc.logs_stream.clone());
+    }
+    headers
+}
+
+fn build_logger_provider(tc: &TelemetryConfig, resource: Resource) -> Option<SdkLoggerProvider> {
+    let headers = log_headers(tc);
+    let exporter = opentelemetry_otlp::LogExporter::builder()
+        .with_http()
+        .with_endpoint(signal_endpoint(tc, "logs"))
+        .with_headers(headers)
+        .with_timeout(EXPORT_TIMEOUT)
+        .build()
+        .inspect_err(|e| eprintln!("failed to build OTLP log exporter: {e}"))
+        .ok()?;
+    Some(
+        SdkLoggerProvider::builder()
+            .with_batch_exporter(exporter)
+            .with_resource(resource)
+            .build(),
+    )
+}
+
+/// Application instruments. Created lazily from the global meter provider,
+/// so [`init`] must run first.
+pub struct Metrics {
+    pub http_duration: Histogram<f64>,
+    pub http_active: UpDownCounter<i64>,
+    pub batch_items: Histogram<u64>,
+    pub batch_duration: Histogram<f64>,
+    pub batch_errors: Counter<u64>,
+    pub auth_cache_lookups: Counter<u64>,
+    pub job_duration: Histogram<f64>,
+}
+
+const LATENCY_BUCKETS: [f64; 15] = [
+    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+pub fn meter() -> Meter {
+    global::meter(SCOPE)
+}
+
+static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
+    let m = meter();
+    Metrics {
+        http_duration: m
+            .f64_histogram("http.server.request.duration")
+            .with_unit("s")
+            .with_description("Duration of HTTP server requests")
+            .with_boundaries(LATENCY_BUCKETS.to_vec())
+            .build(),
+        http_active: m
+            .i64_up_down_counter("http.server.active_requests")
+            .with_description("In-flight HTTP server requests")
+            .build(),
+        batch_items: m
+            .u64_histogram("gim.update_batcher.batch.items")
+            .with_description("Member updates per batch (before / after deduplication)")
+            .with_boundaries(vec![
+                1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0,
+            ])
+            .build(),
+        batch_duration: m
+            .f64_histogram("gim.update_batcher.batch.duration")
+            .with_unit("s")
+            .with_description("Time to write one batch to the database")
+            .with_boundaries(LATENCY_BUCKETS.to_vec())
+            .build(),
+        batch_errors: m
+            .u64_counter("gim.update_batcher.errors")
+            .with_description("Failed batch stages")
+            .build(),
+        auth_cache_lookups: m
+            .u64_counter("gim.auth_cache.lookups")
+            .with_description("Authentication cache lookups by result")
+            .build(),
+        job_duration: m
+            .f64_histogram("gim.job.duration")
+            .with_unit("s")
+            .with_description("Background job run time")
+            .with_boundaries(LATENCY_BUCKETS.to_vec())
+            .build(),
+    }
+});
+
+pub fn metrics() -> &'static Metrics {
+    &METRICS
+}
+
+/// Run one background job: record its duration and outcome, and log
+/// `failure` with the error if it fails.
+pub async fn run_job<E: std::fmt::Display>(
+    job: &'static str,
+    failure: &str,
+    fut: impl std::future::Future<Output = Result<(), E>>,
+) {
+    let started = Instant::now();
+    let result = fut.await;
+    metrics().job_duration.record(
+        started.elapsed().as_secs_f64(),
+        &[
+            KeyValue::new("job", job),
+            KeyValue::new("outcome", if result.is_ok() { "ok" } else { "error" }),
+        ],
+    );
+    if let Err(err) = result {
+        tracing::error!(error = %err, "{failure}");
+    }
+}
+
+/// Request middleware: one server span per request plus latency/in-flight
+/// metrics keyed by route template (bounded cardinality). Replaces the old
+/// per-request access log line.
+pub async fn http_middleware(
+    req: ServiceRequest,
+    next: Next<impl MessageBody>,
+) -> Result<ServiceResponse<impl MessageBody>, Error> {
+    let method = req.method().clone();
+    let route = req
+        .match_pattern()
+        .unwrap_or_else(|| "unmatched".to_owned());
+
+    let span = crate::root_span!(
+        should_sample(),
+        "http.request",
+        otel.name = %format_args!("{} {}", method, route),
+        otel.kind = "server",
+        http.request.method = %method,
+        http.route = %route,
+        http.response.status_code = Empty,
+        otel.status_code = Empty,
+    );
+
+    // Only pay for the access-log fields when that log is enabled.
+    let access = if tracing::enabled!(target: ACCESS_LOG_TARGET, Level::DEBUG) {
+        Some((req.path().to_owned(), user_agent(&req)))
+    } else {
+        None
+    };
+
+    // Records on drop: actix drops this future when the client disconnects
+    // or times out, and that request must still show up in the in-flight
+    // gauge, the duration histogram and the access log.
+    let mut recorder = RequestRecorder::start(method_str(&method), route, span.clone(), access);
+    let result = next.call(req).instrument(span).await;
+
+    recorder.status = Some(match &result {
+        Ok(res) => res.status(),
+        Err(err) => err.as_response_error().status_code(),
+    });
+    result
+}
+
+/// Status recorded for a request whose future was dropped before a response
+/// existed (client disconnected or timed out). Follows nginx's convention.
+pub const CLIENT_CLOSED_REQUEST: u16 = 499;
+
+/// Per-request bookkeeping that runs when dropped, so completion and
+/// cancellation are recorded the same way: +1 on the in-flight gauge now;
+/// on drop -1, the span status, the access-log line and the duration.
+struct RequestRecorder {
+    started: Instant,
+    method: &'static str,
+    route: String,
+    span: tracing::Span,
+    access: Option<(String, String)>,
+    /// Set once the inner service produced a response; `None` on drop means
+    /// the request was cancelled.
+    status: Option<actix_web::http::StatusCode>,
+}
+
+impl RequestRecorder {
+    fn start(
+        method: &'static str,
+        route: String,
+        span: tracing::Span,
+        access: Option<(String, String)>,
+    ) -> Self {
+        metrics().http_active.add(1, &[]);
+        RequestRecorder {
+            started: Instant::now(),
+            method,
+            route,
+            span,
+            access,
+            status: None,
+        }
+    }
+}
+
+impl Drop for RequestRecorder {
+    fn drop(&mut self) {
+        let m = metrics();
+        m.http_active.add(-1, &[]);
+
+        let status = self.status.map_or(CLIENT_CLOSED_REQUEST, |s| s.as_u16());
+        self.span.record("http.response.status_code", status);
+        if self.status.is_some_and(|s| s.is_server_error()) {
+            self.span.record("otel.status_code", "ERROR");
+        }
+
+        let elapsed = self.started.elapsed();
+        if let Some((path, user_agent)) = self.access.take() {
+            tracing::debug!(
+                target: ACCESS_LOG_TARGET,
+                method = self.method,
+                path = %path,
+                status = status,
+                duration_us = elapsed.as_micros() as u64,
+                user_agent = %user_agent,
+                "request",
+            );
+        }
+
+        m.http_duration.record(
+            elapsed.as_secs_f64(),
+            &[
+                KeyValue::new("http.request.method", self.method),
+                KeyValue::new("http.route", std::mem::take(&mut self.route)),
+                KeyValue::new("http.response.status_code", status as i64),
+            ],
+        );
+    }
+}
+
+fn user_agent(req: &ServiceRequest) -> String {
+    req.headers()
+        .get(actix_web::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-")
+        .to_owned()
+}
+
+/// Static method names, so the metric attribute does not allocate.
+fn method_str(method: &actix_web::http::Method) -> &'static str {
+    use actix_web::http::Method;
+    match *method {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        Method::HEAD => "HEAD",
+        Method::PATCH => "PATCH",
+        _ => "_OTHER",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_ratio_controls_sampling_and_tracing_enabled() {
+        // One test: these share the process-wide threshold.
+        set_sample_ratio(0.0);
+        assert!(!tracing_enabled());
+        assert!((0..1000).all(|_| !should_sample()));
+
+        set_sample_ratio(1.0);
+        assert!(tracing_enabled());
+        assert!((0..1000).all(|_| should_sample()));
+
+        set_sample_ratio(0.25);
+        assert!(tracing_enabled());
+        let hits = (0..100_000).filter(|_| should_sample()).count();
+        assert!((22_000..28_000).contains(&hits), "{hits} hits for 25%");
+
+        // Out-of-range and NaN values are clamped rather than misbehaving.
+        set_sample_ratio(f64::NAN);
+        assert!(!tracing_enabled());
+        set_sample_ratio(7.0);
+        assert!((0..1000).all(|_| should_sample()));
+        set_sample_ratio(-1.0);
+        assert!(!tracing_enabled());
+    }
+
+    #[test]
+    fn empty_logs_stream_sends_no_stream_header() {
+        let mut tc = TelemetryConfig {
+            authorization: Some("Basic abc".to_owned()),
+            ..TelemetryConfig::default()
+        };
+        assert_eq!(
+            log_headers(&tc).get("stream-name").map(String::as_str),
+            Some("groupironmen")
+        );
+
+        tc.logs_stream = String::new();
+        let headers = log_headers(&tc);
+        assert!(!headers.contains_key("stream-name"));
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Basic abc")
+        );
+    }
+
+    #[test]
+    fn only_this_crates_info_spans_are_exportable() {
+        use tracing::callsite::Identifier;
+        use tracing::field::FieldSet;
+        use tracing::metadata::Kind;
+
+        struct Cs;
+        impl tracing::Callsite for Cs {
+            fn set_interest(&self, _: tracing::subscriber::Interest) {}
+            fn metadata(&self) -> &tracing::Metadata<'_> {
+                unimplemented!()
+            }
+        }
+        static CS: Cs = Cs;
+        let meta = |target: &'static str, level, kind| {
+            tracing::Metadata::new(
+                "x",
+                target,
+                level,
+                None,
+                None,
+                None,
+                FieldSet::new(&[], Identifier(&CS)),
+                kind,
+            )
+        };
+        assert!(is_exportable_span(&meta(
+            "server::db",
+            Level::INFO,
+            Kind::SPAN
+        )));
+        assert!(!is_exportable_span(&meta(
+            "server::db",
+            Level::DEBUG,
+            Kind::SPAN
+        )));
+        assert!(!is_exportable_span(&meta(
+            "server::db",
+            Level::INFO,
+            Kind::EVENT
+        )));
+        assert!(!is_exportable_span(&meta(
+            "hyper_util::client",
+            Level::INFO,
+            Kind::SPAN
+        )));
+    }
+}

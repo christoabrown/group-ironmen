@@ -8,40 +8,46 @@ use deadpool_postgres::{Client, Transaction};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{HashMap, HashSet};
 use tokio_postgres::Row;
+use tracing::Instrument;
 
 const CURRENT_GROUP_VERSION: i32 = 2;
 pub async fn create_group(client: &mut Client, create_group: &CreateGroup) -> Result<(), ApiError> {
-    let create_group_stmt = client.prepare_cached("INSERT INTO groupironman.groups (group_name, group_token_hash, version) VALUES($1, $2, $3) RETURNING group_id").await?;
-    let create_member_stmt = client
-        .prepare_cached("INSERT INTO groupironman.members (group_id, member_name) VALUES($1, $2)")
-        .await?;
-    let transaction = client.transaction().await?;
+    let span = crate::db_span!("db.create_group");
+    async move {
+        let create_group_stmt = client.prepare_cached("INSERT INTO groupironman.groups (group_name, group_token_hash, version) VALUES($1, $2, $3) RETURNING group_id").await?;
+        let create_member_stmt = client
+            .prepare_cached("INSERT INTO groupironman.members (group_id, member_name) VALUES($1, $2)")
+            .await?;
+        let transaction = client.transaction().await?;
 
-    let hashed_token = token_hash(&create_group.token, &create_group.name);
-    let group_id: i64 = transaction
-        .query_one(
-            &create_group_stmt,
-            &[&create_group.name, &hashed_token, &CURRENT_GROUP_VERSION],
-        )
-        .await?
-        .try_get(0)
-        .map_err(ApiError::GroupCreationError)?;
+        let hashed_token = token_hash(&create_group.token, &create_group.name);
+        let group_id: i64 = transaction
+            .query_one(
+                &create_group_stmt,
+                &[&create_group.name, &hashed_token, &CURRENT_GROUP_VERSION],
+            )
+            .await?
+            .try_get(0)
+            .map_err(ApiError::GroupCreationError)?;
 
-    transaction
-        .execute(&create_member_stmt, &[&group_id, &SHARED_MEMBER])
-        .await
-        .map_err(ApiError::GroupCreationError)?;
-    for member_name in &create_group.member_names {
         transaction
-            .execute(&create_member_stmt, &[&group_id, &member_name])
+            .execute(&create_member_stmt, &[&group_id, &SHARED_MEMBER])
             .await
             .map_err(ApiError::GroupCreationError)?;
-    }
+        for member_name in &create_group.member_names {
+            transaction
+                .execute(&create_member_stmt, &[&group_id, &member_name])
+                .await
+                .map_err(ApiError::GroupCreationError)?;
+        }
 
-    transaction
-        .commit()
-        .await
-        .map_err(ApiError::GroupCreationError)
+        transaction
+            .commit()
+            .await
+            .map_err(ApiError::GroupCreationError)
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn add_group_member(
@@ -49,29 +55,36 @@ pub async fn add_group_member(
     group_id: i64,
     member_name: &str,
 ) -> Result<(), ApiError> {
-    let member_count_stmt = client
-        .prepare_cached(
-            "SELECT COUNT(*) FROM groupironman.members WHERE group_id=$1 AND member_name!=$2",
-        )
-        .await?;
-    let member_count: i64 = client
-        .query_one(&member_count_stmt, &[&group_id, &SHARED_MEMBER])
-        .await?
-        .try_get(0)
-        .map_err(ApiError::AddMemberError)?;
+    let span = crate::db_span!("db.add_group_member");
+    async move {
+        let member_count_stmt = client
+            .prepare_cached(
+                "SELECT COUNT(*) FROM groupironman.members WHERE group_id=$1 AND member_name!=$2",
+            )
+            .await?;
+        let member_count: i64 = client
+            .query_one(&member_count_stmt, &[&group_id, &SHARED_MEMBER])
+            .await?
+            .try_get(0)
+            .map_err(ApiError::AddMemberError)?;
 
-    if member_count >= 5 {
-        return Err(ApiError::GroupFullError);
+        if member_count >= 5 {
+            return Err(ApiError::GroupFullError);
+        }
+
+        let create_member_stmt = client
+            .prepare_cached(
+                "INSERT INTO groupironman.members (group_id, member_name) VALUES($1, $2)",
+            )
+            .await?;
+        client
+            .execute(&create_member_stmt, &[&group_id, &member_name])
+            .await
+            .map_err(ApiError::AddMemberError)?;
+        Ok(())
     }
-
-    let create_member_stmt = client
-        .prepare_cached("INSERT INTO groupironman.members (group_id, member_name) VALUES($1, $2)")
-        .await?;
-    client
-        .execute(&create_member_stmt, &[&group_id, &member_name])
-        .await
-        .map_err(ApiError::AddMemberError)?;
-    Ok(())
+    .instrument(span)
+    .await
 }
 
 pub async fn delete_skills_data_for_member(
@@ -79,39 +92,49 @@ pub async fn delete_skills_data_for_member(
     period: AggregatePeriod,
     member_id: i64,
 ) -> Result<(), ApiError> {
-    let s = format!(
-        r#"
+    let span = crate::db_span!("db.delete_skills_data_for_member");
+    async move {
+        let s = format!(
+            r#"
 DELETE FROM groupironman.skills_{} WHERE member_id=$1
 "#,
-        match period {
-            AggregatePeriod::Day => "day",
-            AggregatePeriod::Month => "month",
-            AggregatePeriod::Year => "year",
-        }
-    );
-    let delete_skills_data_stmt = transaction.prepare_cached(&s).await?;
-    transaction
-        .execute(&delete_skills_data_stmt, &[&member_id])
-        .await?;
+            match period {
+                AggregatePeriod::Day => "day",
+                AggregatePeriod::Month => "month",
+                AggregatePeriod::Year => "year",
+            }
+        );
+        let delete_skills_data_stmt = transaction.prepare_cached(&s).await?;
+        transaction
+            .execute(&delete_skills_data_stmt, &[&member_id])
+            .await?;
 
-    Ok(())
+        Ok(())
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn delete_collection_log_data_for_member(
     transaction: &Transaction<'_>,
     member_id: i64,
 ) -> Result<(), ApiError> {
-    let a = "DELETE FROM groupironman.collection_log WHERE member_id=$1";
-    let delete_collection_stmt = transaction.prepare_cached(a).await?;
-    transaction
-        .execute(&delete_collection_stmt, &[&member_id])
-        .await?;
+    let span = crate::db_span!("db.delete_collection_log_data_for_member");
+    async move {
+        let a = "DELETE FROM groupironman.collection_log WHERE member_id=$1";
+        let delete_collection_stmt = transaction.prepare_cached(a).await?;
+        transaction
+            .execute(&delete_collection_stmt, &[&member_id])
+            .await?;
 
-    let b = "DELETE FROM groupironman.collection_log_new WHERE member_id=$1";
-    let delete_new_stmt = transaction.prepare_cached(b).await?;
-    transaction.execute(&delete_new_stmt, &[&member_id]).await?;
+        let b = "DELETE FROM groupironman.collection_log_new WHERE member_id=$1";
+        let delete_new_stmt = transaction.prepare_cached(b).await?;
+        transaction.execute(&delete_new_stmt, &[&member_id]).await?;
 
-    Ok(())
+        Ok(())
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn get_member_id(
@@ -119,17 +142,22 @@ pub async fn get_member_id(
     group_id: i64,
     member_name: &str,
 ) -> Result<i64, ApiError> {
-    let get_member_id_stmt = client
-        .prepare_cached(
-            "SELECT member_id FROM groupironman.members WHERE group_id=$1 AND member_name=$2",
-        )
-        .await?;
-    let member_id: i64 = client
-        .query_one(&get_member_id_stmt, &[&group_id, &member_name])
-        .await
-        .map_err(ApiError::DeleteGroupMemberError)?
-        .try_get(0)?;
-    Ok(member_id)
+    let span = crate::db_span!("db.get_member_id");
+    async move {
+        let get_member_id_stmt = client
+            .prepare_cached(
+                "SELECT member_id FROM groupironman.members WHERE group_id=$1 AND member_name=$2",
+            )
+            .await?;
+        let member_id: i64 = client
+            .query_one(&get_member_id_stmt, &[&group_id, &member_name])
+            .await
+            .map_err(ApiError::DeleteGroupMemberError)?
+            .try_get(0)?;
+        Ok(member_id)
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn delete_group_member(
@@ -137,27 +165,32 @@ pub async fn delete_group_member(
     group_id: i64,
     member_name: &str,
 ) -> Result<(), ApiError> {
-    let member_id = get_member_id(client, group_id, member_name).await?;
-    let transaction = client.transaction().await?;
-    delete_skills_data_for_member(&transaction, AggregatePeriod::Day, member_id).await?;
-    delete_skills_data_for_member(&transaction, AggregatePeriod::Month, member_id).await?;
-    delete_skills_data_for_member(&transaction, AggregatePeriod::Year, member_id).await?;
-    delete_collection_log_data_for_member(&transaction, member_id).await?;
+    let span = crate::db_span!("db.delete_group_member");
+    async move {
+        let member_id = get_member_id(client, group_id, member_name).await?;
+        let transaction = client.transaction().await?;
+        delete_skills_data_for_member(&transaction, AggregatePeriod::Day, member_id).await?;
+        delete_skills_data_for_member(&transaction, AggregatePeriod::Month, member_id).await?;
+        delete_skills_data_for_member(&transaction, AggregatePeriod::Year, member_id).await?;
+        delete_collection_log_data_for_member(&transaction, member_id).await?;
 
-    let stmt = transaction
-        .prepare_cached("DELETE FROM groupironman.members WHERE group_id=$1 AND member_name=$2")
-        .await?;
-    transaction
-        .execute(&stmt, &[&group_id, &member_name])
-        .await
-        .map_err(ApiError::DeleteGroupMemberError)?;
+        let stmt = transaction
+            .prepare_cached("DELETE FROM groupironman.members WHERE group_id=$1 AND member_name=$2")
+            .await?;
+        transaction
+            .execute(&stmt, &[&group_id, &member_name])
+            .await
+            .map_err(ApiError::DeleteGroupMemberError)?;
 
-    transaction
-        .commit()
-        .await
-        .map_err(ApiError::DeleteGroupMemberError)?;
+        transaction
+            .commit()
+            .await
+            .map_err(ApiError::DeleteGroupMemberError)?;
 
-    Ok(())
+        Ok(())
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn rename_group_member(
@@ -166,16 +199,21 @@ pub async fn rename_group_member(
     original_name: &str,
     new_name: &str,
 ) -> Result<(), ApiError> {
-    let stmt = client
-        .prepare_cached(
-            "UPDATE groupironman.members SET member_name=$1 WHERE group_id=$2 AND member_name=$3",
-        )
-        .await?;
-    client
-        .execute(&stmt, &[&new_name, &group_id, &original_name])
-        .await
-        .map_err(ApiError::RenameGroupMemberError)?;
-    Ok(())
+    let span = crate::db_span!("db.rename_group_member");
+    async move {
+        let stmt = client
+            .prepare_cached(
+                "UPDATE groupironman.members SET member_name=$1 WHERE group_id=$2 AND member_name=$3",
+            )
+            .await?;
+        client
+            .execute(&stmt, &[&new_name, &group_id, &original_name])
+            .await
+            .map_err(ApiError::RenameGroupMemberError)?;
+        Ok(())
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn is_member_in_group(
@@ -183,13 +221,18 @@ pub async fn is_member_in_group(
     group_id: i64,
     member_name: &str,
 ) -> Result<bool, ApiError> {
-    let stmt = client.prepare_cached("SELECT COUNT(member_name) FROM groupironman.members WHERE group_id=$1 AND member_name=$2").await?;
-    let member_count: i64 = client
-        .query_one(&stmt, &[&group_id, &member_name])
-        .await?
-        .try_get(0)
-        .map_err(ApiError::IsMemberInGroupError)?;
-    Ok(member_count > 0)
+    let span = crate::db_span!("db.is_member_in_group");
+    async move {
+        let stmt = client.prepare_cached("SELECT COUNT(member_name) FROM groupironman.members WHERE group_id=$1 AND member_name=$2").await?;
+        let member_count: i64 = client
+            .query_one(&stmt, &[&group_id, &member_name])
+            .await?
+            .try_get(0)
+            .map_err(ApiError::IsMemberInGroupError)?;
+        Ok(member_count > 0)
+    }
+    .instrument(span)
+    .await
 }
 
 pub fn serialize_serde<T>(value: &Option<T>) -> Result<Option<String>, ApiError>
@@ -206,17 +249,22 @@ where
 }
 
 pub async fn get_group(client: &Client, group_name: &str, token: &str) -> Result<i64, ApiError> {
-    let stmt = client
-        .prepare_cached(
-            "SELECT group_id FROM groupironman.groups WHERE group_token_hash=$1 AND group_name=$2",
-        )
-        .await?;
-    let hashed_token = token_hash(token, group_name);
-    let group: Row = client
-        .query_one(&stmt, &[&hashed_token, &group_name])
-        .await
-        .map_err(ApiError::GetGroupError)?;
-    Ok(group.try_get(0)?)
+    let span = crate::db_span!("db.get_group");
+    async move {
+        let stmt = client
+            .prepare_cached(
+                "SELECT group_id FROM groupironman.groups WHERE group_token_hash=$1 AND group_name=$2",
+            )
+            .await?;
+        let hashed_token = token_hash(token, group_name);
+        let group: Row = client
+            .query_one(&stmt, &[&hashed_token, &group_name])
+            .await
+            .map_err(ApiError::GetGroupError)?;
+        Ok(group.try_get(0)?)
+    }
+    .instrument(span)
+    .await
 }
 
 fn try_deserialize_json_column<T>(row: &Row, column: &str) -> Result<Option<T>, ApiError>
@@ -234,9 +282,11 @@ pub async fn get_group_data(
     group_id: i64,
     timestamp: &DateTime<Utc>,
 ) -> Result<Vec<GroupMember>, ApiError> {
-    let stmt = client
-        .prepare_cached(
-            r#"
+    let span = crate::db_span!("db.get_group_data");
+    async move {
+        let stmt = client
+            .prepare_cached(
+                r#"
 SELECT member_name,
 GREATEST(stats_last_update, coordinates_last_update, skills_last_update,
 quests_last_update, inventory_last_update, equipment_last_update, bank_last_update,
@@ -257,41 +307,44 @@ CASE WHEN collection_log_last_update >= $1::TIMESTAMPTZ THEN collection_log ELSE
 CASE WHEN potion_storage_last_update >= $1::TIMESTAMPTZ THEN potion_storage ELSE NULL END as potion_storage
 FROM groupironman.members WHERE group_id=$2
 "#,
-        )
-        .await?;
+            )
+            .await?;
 
-    let rows = client
-        .query(&stmt, &[&timestamp, &group_id])
-        .await
-        .map_err(ApiError::GetGroupDataError)?;
-    let mut result = Vec::with_capacity(rows.len());
-    for row in rows {
-        let member_name = row.try_get("member_name")?;
-        let last_updated: Option<DateTime<Utc>> = row.try_get("last_updated").ok();
-        let group_member = GroupMember {
-            group_id: Some(group_id),
-            name: member_name,
-            last_updated,
-            stats: row.try_get("stats").ok(),
-            coordinates: row.try_get("coordinates").ok(),
-            skills: row.try_get("skills").ok(),
-            quests: row.try_get("quests")?,
-            inventory: row.try_get("inventory").ok(),
-            equipment: row.try_get("equipment").ok(),
-            bank: row.try_get("bank").ok(),
-            rune_pouch: row.try_get("rune_pouch").ok(),
-            seed_vault: row.try_get("seed_vault").ok(),
-            interacting: try_deserialize_json_column(&row, "interacting")?,
-            diary_vars: row.try_get("diary_vars").ok(),
-            shared_bank: Option::None,
-            deposited: Option::None,
-            collection_log_v2: row.try_get("collection_log").ok(),
-            potion_storage: row.try_get("potion_storage").ok(),
-        };
-        result.push(group_member);
+        let rows = client
+            .query(&stmt, &[&timestamp, &group_id])
+            .await
+            .map_err(ApiError::GetGroupDataError)?;
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let member_name = row.try_get("member_name")?;
+            let last_updated: Option<DateTime<Utc>> = row.try_get("last_updated").ok();
+            let group_member = GroupMember {
+                group_id: Some(group_id),
+                name: member_name,
+                last_updated,
+                stats: row.try_get("stats").ok(),
+                coordinates: row.try_get("coordinates").ok(),
+                skills: row.try_get("skills").ok(),
+                quests: row.try_get("quests")?,
+                inventory: row.try_get("inventory").ok(),
+                equipment: row.try_get("equipment").ok(),
+                bank: row.try_get("bank").ok(),
+                rune_pouch: row.try_get("rune_pouch").ok(),
+                seed_vault: row.try_get("seed_vault").ok(),
+                interacting: try_deserialize_json_column(&row, "interacting")?,
+                diary_vars: row.try_get("diary_vars").ok(),
+                shared_bank: Option::None,
+                deposited: Option::None,
+                collection_log_v2: row.try_get("collection_log").ok(),
+                potion_storage: row.try_get("potion_storage").ok(),
+            };
+            result.push(group_member);
+        }
+
+        Ok(result)
     }
-
-    Ok(result)
+    .instrument(span)
+    .await
 }
 
 pub enum AggregatePeriod {
@@ -363,55 +416,71 @@ WHERE time < ($1::timestamptz - interval '{1}') AND (member_id, time) NOT IN (
 }
 
 pub async fn get_last_skills_aggregation(client: &Client) -> Result<DateTime<Utc>, ApiError> {
-    let last_aggregation_stmt = client
-        .prepare_cached(
-            r#"
+    let span = crate::db_span!("db.get_last_skills_aggregation");
+    async move {
+        let last_aggregation_stmt = client
+            .prepare_cached(
+                r#"
 SELECT last_aggregation FROM groupironman.aggregation_info WHERE type='skills'"#,
-        )
-        .await?;
-    let last_aggregation: DateTime<Utc> = client
-        .query_one(&last_aggregation_stmt, &[])
-        .await?
-        .try_get(0)?;
+            )
+            .await?;
+        let last_aggregation: DateTime<Utc> = client
+            .query_one(&last_aggregation_stmt, &[])
+            .await?
+            .try_get(0)?;
 
-    Ok(last_aggregation)
+        Ok(last_aggregation)
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn aggregate_skills(client: &mut Client) -> Result<(), ApiError> {
-    let last_aggregation = get_last_skills_aggregation(client).await?;
+    let span = crate::db_span!("db.aggregate_skills");
+    async move {
+        let last_aggregation = get_last_skills_aggregation(client).await?;
 
-    let transaction = client.transaction().await?;
-    let update_last_aggregation_stmt = transaction
-        .prepare_cached(
-            r#"
+        let transaction = client.transaction().await?;
+        let update_last_aggregation_stmt = transaction
+            .prepare_cached(
+                r#"
 UPDATE groupironman.aggregation_info SET last_aggregation=NOW() WHERE type='skills'"#,
-        )
-        .await?;
-    transaction
-        .execute(&update_last_aggregation_stmt, &[])
-        .await?;
+            )
+            .await?;
+        transaction
+            .execute(&update_last_aggregation_stmt, &[])
+            .await?;
 
-    aggregate_skills_for_period(&transaction, AggregatePeriod::Day, &last_aggregation).await?;
-    aggregate_skills_for_period(&transaction, AggregatePeriod::Month, &last_aggregation).await?;
-    aggregate_skills_for_period(&transaction, AggregatePeriod::Year, &last_aggregation).await?;
-    transaction.commit().await?;
+        aggregate_skills_for_period(&transaction, AggregatePeriod::Day, &last_aggregation).await?;
+        aggregate_skills_for_period(&transaction, AggregatePeriod::Month, &last_aggregation)
+            .await?;
+        aggregate_skills_for_period(&transaction, AggregatePeriod::Year, &last_aggregation).await?;
+        transaction.commit().await?;
 
-    Ok(())
+        Ok(())
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn apply_skills_retention(client: &mut Client) -> Result<(), ApiError> {
-    let last_aggregation = get_last_skills_aggregation(client).await?;
+    let span = crate::db_span!("db.apply_skills_retention");
+    async move {
+        let last_aggregation = get_last_skills_aggregation(client).await?;
 
-    let transaction = client.transaction().await?;
-    apply_skills_retention_for_period(&transaction, AggregatePeriod::Day, &last_aggregation)
-        .await?;
-    apply_skills_retention_for_period(&transaction, AggregatePeriod::Month, &last_aggregation)
-        .await?;
-    apply_skills_retention_for_period(&transaction, AggregatePeriod::Year, &last_aggregation)
-        .await?;
-    transaction.commit().await?;
+        let transaction = client.transaction().await?;
+        apply_skills_retention_for_period(&transaction, AggregatePeriod::Day, &last_aggregation)
+            .await?;
+        apply_skills_retention_for_period(&transaction, AggregatePeriod::Month, &last_aggregation)
+            .await?;
+        apply_skills_retention_for_period(&transaction, AggregatePeriod::Year, &last_aggregation)
+            .await?;
+        transaction.commit().await?;
 
-    Ok(())
+        Ok(())
+    }
+    .instrument(span)
+    .await
 }
 
 pub async fn get_skills_for_period(
@@ -419,47 +488,52 @@ pub async fn get_skills_for_period(
     group_id: i64,
     period: AggregatePeriod,
 ) -> Result<GroupSkillData, ApiError> {
-    let s = format!(
-        r#"
+    let span = crate::db_span!("db.get_skills_for_period");
+    async move {
+        let s = format!(
+            r#"
 SELECT member_name, time, s.skills
 FROM groupironman.skills_{} s
 INNER JOIN groupironman.members m ON m.member_id=s.member_id
 WHERE m.group_id=$1
 "#,
-        match period {
-            AggregatePeriod::Day => "day",
-            AggregatePeriod::Month => "month",
-            AggregatePeriod::Year => "year",
-        }
-    );
-    let get_skills_stmt = client.prepare_cached(&s).await?;
-    let rows = client
-        .query(&get_skills_stmt, &[&group_id])
-        .await
-        .map_err(ApiError::GetSkillsDataError)?;
+            match period {
+                AggregatePeriod::Day => "day",
+                AggregatePeriod::Month => "month",
+                AggregatePeriod::Year => "year",
+            }
+        );
+        let get_skills_stmt = client.prepare_cached(&s).await?;
+        let rows = client
+            .query(&get_skills_stmt, &[&group_id])
+            .await
+            .map_err(ApiError::GetSkillsDataError)?;
 
-    let mut member_data = HashMap::new();
-    for row in rows {
-        let member_name: String = row.try_get("member_name")?;
-        let skill_data = AggregateSkillData {
-            time: row.try_get("time")?,
-            data: row.try_get("skills")?,
-        };
+        let mut member_data = HashMap::new();
+        for row in rows {
+            let member_name: String = row.try_get("member_name")?;
+            let skill_data = AggregateSkillData {
+                time: row.try_get("time")?,
+                data: row.try_get("skills")?,
+            };
 
-        if !member_data.contains_key(&member_name) {
-            member_data.insert(
-                member_name.clone(),
-                MemberSkillData {
-                    name: member_name,
-                    skill_data: vec![skill_data],
-                },
-            );
-        } else if let Some(member_skill_data) = member_data.get_mut(&member_name) {
-            member_skill_data.skill_data.push(skill_data);
+            if !member_data.contains_key(&member_name) {
+                member_data.insert(
+                    member_name.clone(),
+                    MemberSkillData {
+                        name: member_name,
+                        skill_data: vec![skill_data],
+                    },
+                );
+            } else if let Some(member_skill_data) = member_data.get_mut(&member_name) {
+                member_skill_data.skill_data.push(skill_data);
+            }
         }
+
+        Ok(member_data.into_values().collect())
     }
-
-    Ok(member_data.into_values().collect())
+    .instrument(span)
+    .await
 }
 
 pub async fn has_migration_run(client: &mut Client, name: &str) -> Result<bool, ApiError> {
@@ -712,7 +786,7 @@ ORDER BY GREATEST(
             // Skip the first encounter with the duplicate name since that is the entry
             // with the most recent update.
             if !already_encounted.insert(key) {
-                log::info!(
+                tracing::info!(
                     "Renaming duplicate member name '{}' in group '{}'",
                     member_name,
                     group_id
@@ -721,7 +795,7 @@ ORDER BY GREATEST(
                 for _ in 1..5 {
                     let uuid = uuid::Uuid::new_v4().hyphenated().to_string();
                     let new_name = &uuid[..uuid.find("-").unwrap()];
-                    log::info!("Trying new name '{}'", new_name);
+                    tracing::info!("Trying new name '{}'", new_name);
                     if transaction
                         .execute(
                             "UPDATE groupironman.members SET member_name=$1 WHERE member_id=$2",
