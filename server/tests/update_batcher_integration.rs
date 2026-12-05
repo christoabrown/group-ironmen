@@ -175,7 +175,11 @@ fn spawn_worker(
 
 /// Convert a flat bank array to a map of item_id → quantity.
 fn bank_to_map(bank: Vec<i32>) -> std::collections::HashMap<i32, i32> {
-    bank.chunks_exact(2).map(|c| (c[0], c[1])).collect()
+    bank.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[k, v]| (k, v))
+        .collect()
 }
 
 // ──────────────────────────────────────────────────────────────────────────

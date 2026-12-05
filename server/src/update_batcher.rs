@@ -172,52 +172,60 @@ fn coalesce_shared_bank_updates(members: &[GroupMember]) -> Vec<(i64, Vec<i32>)>
     result
 }
 
-/// Collect and validate deposit members from a chunk.
-/// Validates paired item/quantity data and skips malformed arrays (odd
-/// length) and empty arrays.
-fn validate_deposits(chunk: &[GroupMember]) -> Vec<(&GroupMember, &[i32])> {
+/// Indices of the chunk's members with a non-empty deposit. Deposit arrays
+/// are validated as item/quantity pairs at the HTTP boundary.
+fn depositor_indices(chunk: &[GroupMember]) -> Vec<usize> {
     chunk
         .iter()
-        .filter_map(|m| {
-            let deposited = m.deposited.as_ref()?;
-            let group_id = m.group_id?;
-            if deposited.len() % 2 != 0 {
-                tracing::warn!(
-                    group_id,
-                    member_name = %m.name,
-                    len = deposited.len(),
-                    "malformed deposit array",
-                );
-                return None;
-            }
-            if deposited.is_empty() {
-                return None;
-            }
-            Some((m, deposited.as_slice()))
-        })
+        .enumerate()
+        .filter(|(_, m)| m.deposited.as_ref().is_some_and(|d| !d.is_empty()))
+        .map(|(i, _)| i)
         .collect()
 }
 
+/// Add item/quantity pairs into per-item totals.
+fn add_pairs(totals: &mut HashMap<i32, i64>, pairs: &[i32]) {
+    for &[item_id, quantity] in pairs.as_chunks::<2>().0 {
+        let qty = totals.entry(item_id).or_insert(0);
+        *qty = qty.saturating_add(quantity as i64);
+    }
+}
+
+/// Append totals to `out` as pairs sorted by item id, skipping item 0 and
+/// non-positive quantities.
+fn push_sorted_pairs(out: &mut Vec<i32>, totals: HashMap<i32, i64>) {
+    let mut sorted: Vec<_> = totals
+        .into_iter()
+        .filter(|&(item_id, qty)| item_id != 0 && qty > 0)
+        .collect();
+    sorted.sort_unstable_by_key(|&(item_id, _)| item_id);
+    out.reserve(sorted.len() * 2);
+    for (item_id, qty) in sorted {
+        out.push(item_id);
+        out.push(qty as i32);
+    }
+}
+
 fn merge_deposited(older: &[i32], newer: &[i32]) -> Vec<i32> {
-    let mut quantities: HashMap<i32, i64> = HashMap::new();
-    for pair in older.chunks_exact(2) {
-        let qty = quantities.entry(pair[0]).or_insert(0);
-        *qty = qty.saturating_add(pair[1] as i64);
-    }
-    for pair in newer.chunks_exact(2) {
-        let qty = quantities.entry(pair[0]).or_insert(0);
-        *qty = qty.saturating_add(pair[1] as i64);
-    }
-    let mut result = Vec::with_capacity(quantities.len() * 2);
-    let mut sorted: Vec<_> = quantities.iter().collect();
-    sorted.sort_by_key(|(&item_id, _)| item_id);
-    for (&item_id, &qty) in &sorted {
-        if item_id != 0 && qty > 0 {
-            result.push(item_id);
-            result.push(qty as i32);
+    let mut totals = HashMap::new();
+    add_pairs(&mut totals, older);
+    add_pairs(&mut totals, newer);
+    let mut result = Vec::new();
+    push_sorted_pairs(&mut result, totals);
+    result
+}
+
+/// Add deposits to a bank: items already in the bank grow in place, new
+/// items are appended sorted by item id.
+fn add_deposits(bank: &mut Vec<i32>, deposited: &[i32]) {
+    let mut totals = HashMap::new();
+    add_pairs(&mut totals, deposited);
+    for [item_id, qty] in bank.as_chunks_mut::<2>().0 {
+        if let Some(dep) = totals.remove(item_id) {
+            *qty = (*qty as i64).saturating_add(dep) as i32;
         }
     }
-    result
+    push_sorted_pairs(bank, totals);
 }
 
 fn merge_group_member(older: &mut GroupMember, newer: &GroupMember) {
@@ -284,15 +292,16 @@ fn merge_group_member(older: &mut GroupMember, newer: &GroupMember) {
     older.group_id = newer.group_id;
 }
 
-/// Set `bank` for each (group_id, member_name, start, end) row. All banks are
-/// sent as one binary int4[] ($3) and each row takes its slice [start:end].
-/// This avoids text-encoding banks in Rust and parsing them in Postgres.
-const BULK_SET_BANKS_SQL: &str = r#"UPDATE groupironman.members AS a
-SET bank = ($3::int4[])[t.s:t.e], bank_last_update = NOW()
-FROM UNNEST($1::int8[], $2::text[], $4::int4[], $5::int4[]) AS t(group_id, member_name, s, e)
-WHERE a.group_id = t.group_id AND a.member_name = t.member_name::citext"#;
+/// Set the shared-bank member's ($2) `bank` for each (group_id, start, end)
+/// row. All banks are sent as one binary int4[] ($3) and each row takes its
+/// slice [start:end]. This avoids text-encoding banks in Rust and parsing
+/// them in Postgres. The bank_last_update trigger stamps changed banks.
+const SET_SHARED_BANKS_SQL: &str = r#"UPDATE groupironman.members AS a
+SET bank = ($3::int4[])[t.s:t.e]
+FROM UNNEST($1::int8[], $4::int4[], $5::int4[]) AS t(group_id, s, e)
+WHERE a.group_id = t.group_id AND a.member_name = $2::text::citext"#;
 
-/// Banks packed for BULK_SET_BANKS_SQL: one flat array plus 1-based
+/// Banks packed for SET_SHARED_BANKS_SQL: one flat array plus 1-based
 /// inclusive bounds per bank. An empty bank gets start = end + 1, which
 /// Postgres slices to an empty array.
 #[derive(Default)]
@@ -303,6 +312,14 @@ struct FlatBanks {
 }
 
 impl FlatBanks {
+    fn with_capacity(banks: usize, total_len: usize) -> Self {
+        Self {
+            flat: Vec::with_capacity(total_len),
+            starts: Vec::with_capacity(banks),
+            ends: Vec::with_capacity(banks),
+        }
+    }
+
     fn push(&mut self, bank: &[i32]) {
         self.starts.push(self.flat.len() as i32 + 1);
         self.flat.extend_from_slice(bank);
@@ -415,14 +432,14 @@ async fn process_chunk(pool: &Pool, mut chunk: Vec<GroupMember>) {
             }
         };
 
-        let has_deposits = !validate_deposits(&chunk).is_empty();
+        let depositors = depositor_indices(&chunk);
         let result: Result<(), ApiError> = async {
-            if has_deposits {
+            if !depositors.is_empty() {
                 // Lock the depositing members' rows, fold deposits into
                 // their bank, and write everything with the one member
                 // UPDATE, all in one transaction.
                 let transaction = client.transaction().await?;
-                apply_deposits(&transaction, &mut chunk).await?;
+                apply_deposits(&transaction, &mut chunk, &depositors).await?;
                 execute_member_update(&transaction, &update_stmt, &chunk).await?;
                 transaction.commit().await?;
             } else {
@@ -473,79 +490,56 @@ async fn execute_member_update<C: deadpool_postgres::GenericClient>(
     Ok(())
 }
 
-/// Lock the bank rows of members with deposits (SELECT FOR UPDATE, in the
-/// chunk's sorted order) and replace each such member's `bank` field with
-/// its bank plus the deposits. The base is the bank uploaded in this batch
-/// if there is one, else the stored bank.
+/// Lock the bank rows of the members at `depositors` (indices from
+/// depositor_indices; SELECT FOR UPDATE in (group_id, member_name) order)
+/// and replace each such member's `bank` field with its bank plus the
+/// deposits. The base is the bank uploaded in this batch if there is one,
+/// else the stored bank.
 async fn apply_deposits(
     transaction: &deadpool_postgres::Transaction<'_>,
     chunk: &mut [GroupMember],
+    depositors: &[usize],
 ) -> Result<(), ApiError> {
-    let (group_ids, member_names): (Vec<i64>, Vec<String>) = validate_deposits(chunk)
-        .iter()
-        .map(|(m, _)| (m.group_id.unwrap_or(0), m.name.clone()))
-        .unzip();
-
     let select_stmt = transaction
         .prepare_cached(
-            r#"SELECT a.group_id, t.member_name, a.bank
+            r#"SELECT t.ord, a.bank
 FROM groupironman.members a
-JOIN UNNEST($1::int8[], $2::text[]) AS t(group_id, member_name)
+JOIN UNNEST($1::int8[], $2::text[]) WITH ORDINALITY AS t(group_id, member_name, ord)
 ON a.group_id = t.group_id AND a.member_name = t.member_name::citext
+ORDER BY a.group_id, a.member_name
 FOR UPDATE"#,
         )
         .await?;
-    let rows = transaction
-        .query(&select_stmt, &[&group_ids, &member_names])
-        .await?;
+    let rows = {
+        let (group_ids, member_names): (Vec<Option<i64>>, Vec<&str>) = depositors
+            .iter()
+            .map(|&i| (chunk[i].group_id, chunk[i].name.as_str()))
+            .unzip();
+        transaction
+            .query(&select_stmt, &[&group_ids, &member_names])
+            .await?
+    };
 
-    let mut bank_map: HashMap<(i64, String), Vec<i32>> = HashMap::with_capacity(rows.len());
+    // Stored bank per depositor, by position; None if the member's row is missing.
+    let mut stored_banks: Vec<Option<Vec<i32>>> = vec![None; depositors.len()];
     for row in &rows {
-        let group_id: i64 = row.try_get("group_id")?;
-        let member_name: String = row.try_get("member_name")?;
-        let bank: Option<Vec<i32>> = row.try_get("bank").ok();
-        bank_map.insert((group_id, member_name), bank.unwrap_or_default());
+        let ord: i64 = row.try_get(0)?;
+        let bank: Option<Vec<i32>> = row.try_get(1)?;
+        stored_banks[ord as usize - 1] = Some(bank.unwrap_or_default());
     }
 
-    for member in chunk.iter_mut() {
-        let Some(deposited) = member.deposited.as_deref() else {
-            continue;
-        };
-        if deposited.is_empty() || deposited.len() % 2 != 0 {
-            continue;
-        }
-        let group_id = member.group_id.unwrap_or(0);
-        let Some(stored) = bank_map.remove(&(group_id, member.name.clone())) else {
+    for (&i, stored) in depositors.iter().zip(stored_banks) {
+        let member = &mut chunk[i];
+        let Some(stored) = stored else {
             tracing::warn!(
-                group_id,
+                group_id = member.group_id,
                 member_name = %member.name,
                 "deposit for unknown member skipped",
             );
             continue;
         };
         let mut bank = member.bank.take().unwrap_or(stored);
-
-        let mut deposited_map: HashMap<i32, i64> = HashMap::new();
-        for pair in deposited.chunks_exact(2) {
-            let qty = deposited_map.entry(pair[0]).or_insert(0);
-            *qty = qty.saturating_add(pair[1] as i64);
-        }
-        for i in (0..bank.len()).step_by(2) {
-            if i + 1 >= bank.len() {
-                break;
-            }
-            if let Some(dep) = deposited_map.remove(&bank[i]) {
-                bank[i + 1] = (bank[i + 1] as i64).saturating_add(dep) as i32;
-            }
-        }
-        let mut remaining: Vec<_> = deposited_map.into_iter().collect();
-        remaining.sort_by_key(|&(item_id, _)| item_id);
-        for (item_id, qty) in remaining {
-            if item_id != 0 && qty > 0 {
-                bank.push(item_id);
-                bank.push(qty as i32);
-            }
-        }
+        add_deposits(&mut bank, member.deposited.as_deref().unwrap_or_default());
         member.bank = Some(bank);
     }
     Ok(())
@@ -565,19 +559,25 @@ async fn process_shared_bank_updates(
         }
 
         let group_ids: Vec<i64> = updates.iter().map(|(group_id, _)| *group_id).collect();
-        let names = vec![SHARED_MEMBER; updates.len()];
-        let mut banks = FlatBanks::default();
+        let total_len = updates.iter().map(|(_, bank)| bank.len()).sum();
+        let mut banks = FlatBanks::with_capacity(updates.len(), total_len);
         for (_, bank) in updates {
             banks.push(bank);
         }
 
         let client = pool.get().await?;
-        let stmt = client.prepare_cached(BULK_SET_BANKS_SQL).await?;
+        let stmt = client.prepare_cached(SET_SHARED_BANKS_SQL).await?;
 
         client
             .execute(
                 &stmt,
-                &[&group_ids, &names, &banks.flat, &banks.starts, &banks.ends],
+                &[
+                    &group_ids,
+                    &SHARED_MEMBER,
+                    &banks.flat,
+                    &banks.starts,
+                    &banks.ends,
+                ],
             )
             .await
             .map_err(ApiError::UpdateGroupMemberError)?;
@@ -593,6 +593,15 @@ mod tests {
     use super::*;
     use crate::models::GroupMember;
     use chrono::DateTime;
+
+    fn pairs_to_map(pairs: &[i32]) -> HashMap<i32, i32> {
+        pairs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[k, v]| (k, v))
+            .collect()
+    }
 
     fn make_member(group_id: Option<i64>, name: &str) -> GroupMember {
         GroupMember {
@@ -624,7 +633,7 @@ mod tests {
         let older = vec![1, 5, 2, 10];
         let newer = vec![3, 7, 4, 2];
         let result = merge_deposited(&older, &newer);
-        let map: HashMap<i32, i32> = result.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        let map = pairs_to_map(&result);
         assert_eq!(map.get(&1), Some(&5));
         assert_eq!(map.get(&2), Some(&10));
         assert_eq!(map.get(&3), Some(&7));
@@ -636,7 +645,7 @@ mod tests {
         let older = vec![1, 5];
         let newer = vec![1, 3];
         let result = merge_deposited(&older, &newer);
-        let map: HashMap<i32, i32> = result.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        let map = pairs_to_map(&result);
         assert_eq!(map.get(&1), Some(&8));
         assert_eq!(map.len(), 1);
     }
@@ -646,7 +655,7 @@ mod tests {
         let older = vec![0, 5];
         let newer = vec![1, 3];
         let result = merge_deposited(&older, &newer);
-        let map: HashMap<i32, i32> = result.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        let map = pairs_to_map(&result);
         assert!(!map.contains_key(&0));
         assert_eq!(map.get(&1), Some(&3));
     }
@@ -656,7 +665,7 @@ mod tests {
         let older = vec![1, 0];
         let newer = vec![2, 5];
         let result = merge_deposited(&older, &newer);
-        let map: HashMap<i32, i32> = result.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        let map = pairs_to_map(&result);
         assert!(!map.contains_key(&1));
         assert_eq!(map.get(&2), Some(&5));
     }
@@ -669,10 +678,10 @@ mod tests {
 
     #[test]
     fn test_merge_deposited_saturating_add_prevents_overflow() {
-        let older = vec![1, i32::MAX as i32];
-        let newer = vec![1, i32::MAX as i32];
+        let older = vec![1, i32::MAX];
+        let newer = vec![1, i32::MAX];
         let result = merge_deposited(&older, &newer);
-        let map: HashMap<i32, i32> = result.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        let map = pairs_to_map(&result);
         // i32::MAX + i32::MAX = 4294967294 (i64), which truncates to -2 as i32.
         // The saturating_add on i64 prevents i64 overflow; the as i32 cast
         // is expected to truncate since the accumulated value exceeds i32::MAX.
@@ -732,7 +741,7 @@ mod tests {
 
         merge_group_member(&mut older, &newer);
         let deposited = older.deposited.as_ref().unwrap();
-        let map: HashMap<i32, i32> = deposited.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        let map = pairs_to_map(deposited);
         assert_eq!(map.get(&1), Some(&8));
         assert_eq!(map.get(&2), Some(&7));
     }
@@ -1017,72 +1026,117 @@ mod tests {
         assert_eq!(result[0].1, vec![3, 4]);
     }
 
-    // -- validate_deposits --
+    // -- depositor_indices --
 
     #[test]
-    fn test_validate_deposits_valid() {
-        let mut m = make_member(Some(1), "alice");
-        m.deposited = Some(vec![1, 5, 2, 10]);
-
-        let members = [m];
-        let result = validate_deposits(&members);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].1, &[1, 5, 2, 10]);
-    }
-
-    #[test]
-    fn test_validate_deposits_odd_length_skipped() {
-        let mut m = make_member(Some(1), "alice");
-        m.deposited = Some(vec![1, 5, 2]);
-
-        let members = [m];
-        let result = validate_deposits(&members);
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_validate_deposits_empty_skipped() {
-        let mut m = make_member(Some(1), "alice");
-        m.deposited = Some(vec![]);
-
-        let members = [m];
-        let result = validate_deposits(&members);
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_validate_deposits_none_skipped() {
-        let m = make_member(Some(1), "alice");
-        let members = [m];
-        let result = validate_deposits(&members);
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_validate_deposits_none_group_id_skipped() {
-        let mut m = make_member(None, "alice");
-        m.deposited = Some(vec![1, 5]);
-
-        let members = [m];
-        let result = validate_deposits(&members);
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_validate_deposits_mixed_valid_and_invalid() {
+    fn test_depositor_indices_skips_none_and_empty() {
         let mut a = make_member(Some(1), "alice");
         a.deposited = Some(vec![1, 5]);
+        let b = make_member(Some(1), "bob");
+        let mut c = make_member(Some(1), "carol");
+        c.deposited = Some(vec![]);
+        let mut d = make_member(Some(2), "dave");
+        d.deposited = Some(vec![3, 7]);
 
-        let mut b = make_member(Some(1), "bob");
-        b.deposited = Some(vec![1, 5, 2]);
+        assert_eq!(depositor_indices(&[a, b, c, d]), vec![0, 3]);
+    }
 
-        let mut c = make_member(Some(2), "carol");
-        c.deposited = Some(vec![3, 7]);
+    // -- add_deposits --
 
-        let members = [a, b, c];
-        let result = validate_deposits(&members);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].0.name, "alice");
-        assert_eq!(result[1].0.name, "carol");
+    #[test]
+    fn test_add_deposits_existing_item_grows_in_place() {
+        let mut bank = vec![995, 100, 4151, 1];
+        add_deposits(&mut bank, &[995, 50]);
+        assert_eq!(bank, vec![995, 150, 4151, 1]);
+    }
+
+    #[test]
+    fn test_add_deposits_new_items_appended_sorted() {
+        let mut bank = vec![4151, 1];
+        add_deposits(&mut bank, &[995, 10, 0, 5, 2, 3, 995, 5]);
+        assert_eq!(bank, vec![4151, 1, 2, 3, 995, 15]);
+    }
+
+    #[test]
+    fn test_add_deposits_empty_bank() {
+        let mut bank = vec![];
+        add_deposits(&mut bank, &[7, 1]);
+        assert_eq!(bank, vec![7, 1]);
+    }
+
+    // -- FlatBanks --
+
+    /// Slice like Postgres does: 1-based inclusive bounds, empty when
+    /// start > end.
+    fn pg_slice(banks: &FlatBanks, i: usize) -> &[i32] {
+        let (s, e) = (banks.starts[i] as usize, banks.ends[i] as usize);
+        if s > e {
+            &[]
+        } else {
+            &banks.flat[s - 1..e]
+        }
+    }
+
+    #[test]
+    fn test_flat_banks_default_is_empty() {
+        let banks = FlatBanks::default();
+        assert!(banks.flat.is_empty());
+        assert!(banks.starts.is_empty());
+        assert!(banks.ends.is_empty());
+    }
+
+    #[test]
+    fn test_flat_banks_single_bank() {
+        let mut banks = FlatBanks::default();
+        banks.push(&[995, 100, 4151, 1]);
+
+        assert_eq!(banks.flat, vec![995, 100, 4151, 1]);
+        assert_eq!(banks.starts, vec![1]);
+        assert_eq!(banks.ends, vec![4]);
+        assert_eq!(pg_slice(&banks, 0), &[995, 100, 4151, 1]);
+    }
+
+    #[test]
+    fn test_flat_banks_empty_bank_start_is_end_plus_one() {
+        let mut banks = FlatBanks::default();
+        banks.push(&[]);
+
+        assert!(banks.flat.is_empty());
+        assert_eq!(banks.starts, vec![1]);
+        assert_eq!(banks.ends, vec![0]);
+        assert_eq!(banks.starts[0], banks.ends[0] + 1);
+        assert!(pg_slice(&banks, 0).is_empty());
+    }
+
+    #[test]
+    fn test_flat_banks_multiple_banks() {
+        let mut banks = FlatBanks::default();
+        banks.push(&[1, 2]);
+        banks.push(&[3, 4, 5, 6]);
+        banks.push(&[7, 8]);
+
+        assert_eq!(banks.flat, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(banks.starts, vec![1, 3, 7]);
+        assert_eq!(banks.ends, vec![2, 6, 8]);
+        assert_eq!(pg_slice(&banks, 0), &[1, 2]);
+        assert_eq!(pg_slice(&banks, 1), &[3, 4, 5, 6]);
+        assert_eq!(pg_slice(&banks, 2), &[7, 8]);
+    }
+
+    #[test]
+    fn test_flat_banks_empty_first_and_middle_banks() {
+        let mut banks = FlatBanks::default();
+        banks.push(&[]);
+        banks.push(&[1, 2]);
+        banks.push(&[]);
+        banks.push(&[3, 4]);
+
+        assert_eq!(banks.flat, vec![1, 2, 3, 4]);
+        assert_eq!(banks.starts, vec![1, 1, 3, 3]);
+        assert_eq!(banks.ends, vec![0, 2, 2, 4]);
+        assert!(pg_slice(&banks, 0).is_empty());
+        assert_eq!(pg_slice(&banks, 1), &[1, 2]);
+        assert!(pg_slice(&banks, 2).is_empty());
+        assert_eq!(pg_slice(&banks, 3), &[3, 4]);
     }
 }
