@@ -111,6 +111,11 @@ logs_stream = ""
         let _child = child.enter();
         tracing::info!(target: "server::unauthed", "hello from test");
     }
+    // An ERROR log marks the span it is logged in and is attached to it as a
+    // span event.
+    server::root_span!(true, "job.logged_failure").in_scope(|| {
+        tracing::error!(target: "server::unauthed", error = "kaboom", "logged job failed");
+    });
     // Outside a trace (an unsampled request) `child_span!` creates nothing,
     // so unsampled requests pay for no spans at all.
     assert!(!telemetry::in_trace());
@@ -150,6 +155,14 @@ logs_stream = ""
     assert!(contains(&trace_body, "job.skills"));
     assert!(contains(&trace_body, "db.child_span"));
     assert!(!contains(&trace_body, "db.orphan_span"));
+    assert!(
+        contains(&trace_body, "logged job failed") && contains(&trace_body, "kaboom"),
+        "an ERROR log must be attached to its span"
+    );
+    assert!(
+        !contains(&trace_body, "hello from test"),
+        "non-ERROR events are exported only as logs"
+    );
 
     assert!(!logs.is_empty(), "logs were not flushed on drop");
     assert!(logs.iter().any(|r| contains(&r.body, "hello from test")));

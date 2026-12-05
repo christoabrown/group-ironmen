@@ -27,7 +27,7 @@ use actix_web::{
 use opentelemetry::{
     global,
     metrics::{Counter, Histogram, Meter, UpDownCounter},
-    trace::{TraceContextExt as _, TracerProvider as _},
+    trace::{Status, TraceContextExt as _, TracerProvider as _},
     KeyValue,
 };
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
@@ -48,8 +48,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing::{field::Empty, Instrument, Level};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::{
-    filter::{dynamic_filter_fn, filter_fn, EnvFilter, FilterExt, LevelFilter, Targets},
+    filter::{dynamic_filter_fn, filter_fn, EnvFilter, FilterExt, LevelFilter},
     layer::SubscriberExt,
     util::SubscriberInitExt,
     Layer,
@@ -72,6 +73,17 @@ const EXPORTER_TARGETS: [&str; 6] = [
 /// Target of spans that may start a trace; create them with [`root_span!`](crate::root_span!).
 /// Every other span is exported only if it is created inside one of these.
 pub const ROOT_TARGET: &str = "server::root";
+
+/// Target prefix of everything this crate logs or traces.
+const CRATE_TARGET: &str = "server";
+
+/// Whether `target` is this crate or one of its modules. A plain prefix match
+/// would also take other crates named `server*` (such as `server_fn`).
+fn is_crate_target(target: &str) -> bool {
+    target
+        .strip_prefix(CRATE_TARGET)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
 
 /// A root span (see [`ROOT_TARGET`]) if `$enabled`, else a disabled span.
 /// Pass [`should_sample()`] for head-sampled work, or [`tracing_enabled()`]
@@ -110,6 +122,84 @@ macro_rules! db_span {
     ($name:literal) => {
         $crate::child_span!($name, otel.kind = "client", db.system.name = "postgresql")
     };
+}
+
+/// Run `$fut` inside a [`db_span!`](crate::db_span!) named `$name`, with
+/// [`traced`] marking the span failed if it returns a failure.
+#[macro_export]
+macro_rules! db_traced {
+    ($name:literal, $fut:expr $(,)?) => {
+        $crate::telemetry::traced($crate::db_span!($name), $fut)
+    };
+}
+
+/// Mark `span` as failed (OTel status ERROR) with `err` as the status
+/// description. A no-op on a disabled (unsampled) span, so the message is
+/// only formatted when the span is actually exported.
+fn mark_span_error(span: &tracing::Span, err: &dyn std::fmt::Display) {
+    if !span.is_disabled() {
+        span.set_status(Status::error(err.to_string()));
+    }
+}
+
+/// Events the trace layer sees: this crate's ERROR events. tracing-opentelemetry
+/// marks the span each is logged in as failed (status ERROR) and attaches the
+/// event, with its message and `error` field, to that span. Other events are
+/// exported only as logs.
+pub fn is_traced_event(meta: &tracing::Metadata<'_>) -> bool {
+    meta.is_event() && *meta.level() == Level::ERROR && is_crate_target(meta.target())
+}
+
+/// Run `fut` inside `span` (as [`Instrument::instrument`] does) and mark the
+/// span as failed if `fut` returns a server error. Errors that only reject a
+/// request (a 4xx: bad input, a full group) are not failures of this service
+/// and leave the span status unset.
+pub fn traced<T, E, F>(span: tracing::Span, fut: F) -> Traced<F>
+where
+    E: actix_web::ResponseError,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    Traced {
+        inner: fut.instrument(span),
+    }
+}
+
+/// The future [`traced`] returns.
+///
+/// A hand-written future rather than an `async` block: an `async` block would
+/// hold both the moved-in future and the pinned `Instrumented` built from it,
+/// doubling its size at every level of nesting (a db call that makes other
+/// db calls grew from ~1.4 KB to ~5 KB). This one is exactly the size of the
+/// `Instrumented` it wraps.
+pub struct Traced<F> {
+    inner: tracing::instrument::Instrumented<F>,
+}
+
+impl<T, E, F> std::future::Future for Traced<F>
+where
+    E: actix_web::ResponseError,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    type Output = Result<T, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: `inner` is structurally pinned: it is never moved out of
+        // `Traced`, `Traced` has no `Drop` impl, and `Traced` is `Unpin` only
+        // when `Instrumented<F>` is.
+        let mut inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+        let result = std::task::ready!(inner.as_mut().poll(cx));
+        // Mark `span` itself, not `Span::current()`: entering a disabled span
+        // leaves the enclosing span current, which must not be marked instead.
+        if let Err(err) = &result {
+            if err.status_code().is_server_error() {
+                mark_span_error(inner.span(), err);
+            }
+        }
+        std::task::Poll::Ready(result)
+    }
 }
 
 /// Whether we are inside a sampled trace: the trace layer attaches an active
@@ -229,25 +319,23 @@ pub fn init(config: &Config) -> Telemetry {
     let meter_provider = build_meter_provider(tc, resource.clone());
     let logger_provider = build_logger_provider(tc, resource);
 
-    let mut log_targets = Targets::new()
-        .with_target("server", tc.log_level.as_level())
-        .with_default(Level::WARN);
-    for target in EXPORTER_TARGETS {
-        log_targets = log_targets.with_target(target, LevelFilter::OFF);
-    }
     // Only this crate's spans, and only roots or spans under a (sampled) root.
-    // Events are exported as logs, not duplicated as span events.
-    // The callsite filter and level hint keep every other callsite (all
+    // Of events, only this crate's ERRORs (see `is_traced_event`); the rest
+    // are exported as logs, not duplicated as span events.
+    // The callsite filter and level hint keep every other callsite (other
     // events, other crates, DEBUG/TRACE) statically disabled for this layer;
     // without them tracing re-checks every callsite at runtime and lifts the
     // global (and `log`) max level to TRACE.
     // Safety net: child spans are already gated by `child_span!`, but a span
     // created any other way outside a trace must not become its own root.
     let trace_filter = dynamic_filter_fn(|meta, cx| {
-        meta.is_span() && (meta.target() == ROOT_TARGET || cx.lookup_current().is_some())
+        is_traced_event(meta)
+            || meta.is_span() && (meta.target() == ROOT_TARGET || cx.lookup_current().is_some())
     })
     .with_callsite_filter(|meta| {
-        if is_exportable_span(meta) {
+        if is_traced_event(meta) {
+            tracing::subscriber::Interest::always()
+        } else if is_exportable_span(meta) {
             // Root/parent checks need the current span, so ask per span.
             tracing::subscriber::Interest::sometimes()
         } else {
@@ -266,12 +354,16 @@ pub fn init(config: &Config) -> Telemetry {
             .with_tracked_inactivity(false)
             .with_filter(trace_filter)
     });
-    // Events only: a `Targets` filter would also enable every `server` span at
-    // INFO, forcing the registry to build db.*/update_batcher.* spans for
-    // unsampled requests even though nothing exports them. Log/trace
-    // correlation does not need spans here; it reads the OTel context that
-    // the trace layer attaches for sampled spans.
-    let log_filter = log_targets.and(events_only());
+    // Events only: enabling `server` spans here would force the registry to
+    // build db.*/update_batcher.* spans for unsampled requests even though
+    // nothing exports them. Log/trace correlation does not need spans here;
+    // it reads the OTel context that the trace layer attaches for sampled
+    // spans.
+    let crate_level = tc.log_level.as_level();
+    let log_filter = filter_fn(move |meta| {
+        meta.is_event() && is_exported_log(meta.target(), *meta.level(), crate_level)
+    })
+    .with_max_level_hint(LevelFilter::from_level(crate_level.max(Level::WARN)));
     let log_layer = logger_provider.as_ref().map(|provider| {
         opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(provider)
             .with_filter(log_filter)
@@ -311,9 +403,22 @@ fn events_only<S>() -> impl tracing_subscriber::layer::Filter<S> {
     filter_fn(|meta| meta.is_event()).with_max_level_hint(LevelFilter::TRACE)
 }
 
+/// Whether an event is exported as a log: this crate's (matched exactly, see
+/// [`is_crate_target`]) at `crate_level`, the exporter's own never, and
+/// everything else at WARN.
+fn is_exported_log(target: &str, level: Level, crate_level: Level) -> bool {
+    if is_crate_target(target) {
+        level <= crate_level
+    } else if EXPORTER_TARGETS.iter().any(|t| target.starts_with(t)) {
+        false
+    } else {
+        level <= Level::WARN
+    }
+}
+
 /// Callsites the trace layer may ever export: this crate's INFO-or-higher spans.
 fn is_exportable_span(meta: &tracing::Metadata<'_>) -> bool {
-    meta.is_span() && meta.target().starts_with("server") && *meta.level() <= Level::INFO
+    meta.is_span() && is_crate_target(meta.target()) && *meta.level() <= Level::INFO
 }
 
 fn headers(tc: &TelemetryConfig) -> HashMap<String, String> {
@@ -464,25 +569,31 @@ pub fn metrics() -> &'static Metrics {
     &METRICS
 }
 
-/// Run one background job: record its duration and outcome, and log
-/// `failure` with the error if it fails.
+/// Run one background job inside `span`: record its duration and outcome,
+/// and log `failure` with the error (which marks `span` as failed) if it
+/// fails.
 pub async fn run_job<E: std::fmt::Display>(
     job: &'static str,
     failure: &str,
+    span: tracing::Span,
     fut: impl std::future::Future<Output = Result<(), E>>,
 ) {
-    let started = Instant::now();
-    let result = fut.await;
-    metrics().job_duration.record(
-        started.elapsed().as_secs_f64(),
-        &[
-            KeyValue::new("job", job),
-            KeyValue::new("outcome", if result.is_ok() { "ok" } else { "error" }),
-        ],
-    );
-    if let Err(err) = result {
-        tracing::error!(error = %err, "{failure}");
+    async {
+        let started = Instant::now();
+        let result = fut.await;
+        metrics().job_duration.record(
+            started.elapsed().as_secs_f64(),
+            &[
+                KeyValue::new("job", job),
+                KeyValue::new("outcome", if result.is_ok() { "ok" } else { "error" }),
+            ],
+        );
+        if let Err(err) = result {
+            tracing::error!(error = %err, "{failure}");
+        }
     }
+    .instrument(span)
+    .await
 }
 
 /// Request middleware: one server span per request plus latency/in-flight
@@ -505,7 +616,6 @@ pub async fn http_middleware(
         http.request.method = %method,
         http.route = %route,
         http.response.status_code = Empty,
-        otel.status_code = Empty,
     );
 
     // Only pay for the access-log fields when that log is enabled.
@@ -521,10 +631,19 @@ pub async fn http_middleware(
     let mut recorder = RequestRecorder::start(method_str(&method), route, span.clone(), access);
     let result = next.call(req).instrument(span).await;
 
-    recorder.status = Some(match &result {
-        Ok(res) => res.status(),
-        Err(err) => err.as_response_error().status_code(),
-    });
+    let (status, err) = match &result {
+        Ok(res) => (res.status(), res.response().error()),
+        Err(err) => (err.as_response_error().status_code(), Some(err)),
+    };
+    // A 4xx is the client's mistake, not a failure of this service.
+    if status.is_server_error() {
+        let description: &dyn std::fmt::Display = match err {
+            Some(err) => err,
+            None => &status,
+        };
+        mark_span_error(&recorder.span, description);
+    }
+    recorder.status = Some(status);
     result
 }
 
@@ -534,7 +653,7 @@ pub const CLIENT_CLOSED_REQUEST: u16 = 499;
 
 /// Per-request bookkeeping that runs when dropped, so completion and
 /// cancellation are recorded the same way: +1 on the in-flight gauge now;
-/// on drop -1, the span status, the access-log line and the duration.
+/// on drop -1, the response status, the access-log line and the duration.
 struct RequestRecorder {
     started: Instant,
     method: &'static str,
@@ -572,9 +691,6 @@ impl Drop for RequestRecorder {
 
         let status = self.status.map_or(CLIENT_CLOSED_REQUEST, |s| s.as_u16());
         self.span.record("http.response.status_code", status);
-        if self.status.is_some_and(|s| s.is_server_error()) {
-            self.span.record("otel.status_code", "ERROR");
-        }
 
         let elapsed = self.started.elapsed();
         if let Some((path, user_agent)) = self.access.take() {
@@ -626,6 +742,20 @@ fn method_str(method: &actix_web::http::Method) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_logs_match_this_crate_exactly() {
+        let debug = Level::DEBUG;
+        assert!(is_exported_log("server", debug, debug));
+        assert!(is_exported_log("server::db", debug, debug));
+        // Other crates named `server*` get the default WARN, not our level.
+        assert!(!is_exported_log("server_fn", debug, debug));
+        assert!(is_exported_log("server_fn", Level::WARN, debug));
+        assert!(!is_exported_log("serverless", Level::INFO, debug));
+        // The exporter's own events are never exported.
+        assert!(!is_exported_log("opentelemetry_sdk", Level::ERROR, debug));
+        assert!(!is_exported_log("reqwest::connect", Level::ERROR, debug));
+    }
 
     #[test]
     fn sample_ratio_controls_sampling_and_tracing_enabled() {
@@ -717,6 +847,22 @@ mod tests {
             "hyper_util::client",
             Level::INFO,
             Kind::SPAN
+        )));
+        assert!(is_exportable_span(&meta("server", Level::INFO, Kind::SPAN)));
+        assert!(!is_exportable_span(&meta(
+            "server_fn::client",
+            Level::INFO,
+            Kind::SPAN
+        )));
+        assert!(!is_traced_event(&meta(
+            "server_utils",
+            Level::ERROR,
+            Kind::EVENT
+        )));
+        assert!(is_traced_event(&meta(
+            "server::db",
+            Level::ERROR,
+            Kind::EVENT
         )));
     }
 }

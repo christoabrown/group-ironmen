@@ -184,9 +184,9 @@ async fn authenticate_via_db(
         .await
         .map_err(|_| actix_web::error::ErrorInternalServerError(""))?;
 
-    let group_id = db::get_group(&client, group_name, token)
-        .await
-        .map_err(|_| actix_web::error::ErrorUnauthorized(""))?;
+    // ApiError's status mapping answers a missing group with 401 and any
+    // database failure with 500.
+    let group_id = db::get_group(&client, group_name, token).await?;
 
     cache.insert(group_name, token_hash.to_owned(), group_id);
     Ok(group_id)

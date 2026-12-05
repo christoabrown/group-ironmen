@@ -63,22 +63,27 @@ pub fn start_ge_updater() {
             interval.tick().await;
             // Background jobs run a few dozen times a day, so each run is
             // traced whenever tracing is on, rather than head-sampled.
-            async {
-                tracing::info!("Fetching latest ge prices");
-                telemetry::run_job(
-                    "ge_prices",
-                    "Failed to fetch latest ge prices",
-                    update_ge_prices(),
-                )
+            run_ge_prices_job()
+                .instrument(crate::root_span!(
+                    telemetry::tracing_enabled(),
+                    "job.ge_prices"
+                ))
                 .await;
-            }
-            .instrument(crate::root_span!(
-                telemetry::tracing_enabled(),
-                "job.ge_prices"
-            ))
-            .await;
         }
     });
+}
+
+/// Same shape as [`run_skills_jobs`]: the work runs in a child span of the
+/// job's root span, which carries the failure.
+async fn run_ge_prices_job() {
+    tracing::info!("Fetching latest ge prices");
+    telemetry::run_job(
+        "ge_prices",
+        "Failed to fetch latest ge prices",
+        crate::child_span!("job.ge_prices.update"),
+        update_ge_prices(),
+    )
+    .await;
 }
 
 pub fn start_skills_aggregator(db_pool: Pool) {
@@ -107,15 +112,18 @@ async fn run_skills_jobs(db_pool: &Pool) {
         }
     };
 
+    // Each job gets its own child span carrying its own error.
     telemetry::run_job(
         "skills_aggregate",
         "Failed to aggregate skills",
+        crate::child_span!("job.skills.aggregate"),
         db::aggregate_skills(&mut client),
     )
     .await;
     telemetry::run_job(
         "skills_retention",
         "Failed to apply skills retention",
+        crate::child_span!("job.skills.retention"),
         db::apply_skills_retention(&mut client),
     )
     .await;

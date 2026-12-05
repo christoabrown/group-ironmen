@@ -1,7 +1,7 @@
 use crate::db::serialize_serde;
 use crate::error::ApiError;
 use crate::models::{GroupMember, SHARED_MEMBER};
-use crate::telemetry::metrics;
+use crate::telemetry::{metrics, traced};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
 use futures_util::stream::{self, StreamExt};
@@ -414,48 +414,46 @@ async fn process_chunk(pool: &Pool, mut chunk: Vec<GroupMember>) {
     async move {
         let chunk_size = chunk.len();
 
-        let mut client = match pool.get().await {
-            Ok(client) => client,
-            Err(e) => {
-                record_batch_error("checkout");
-                tracing::error!(chunk_size, error = %e, "checkout failed");
-                return;
-            }
-        };
+        // Each failure is tagged with the stage it happened in, and handled
+        // once below.
+        let result: Result<(), (&'static str, ApiError)> = async {
+            let mut client = pool.get().await.map_err(|e| ("checkout", e.into()))?;
+            let update_stmt = client
+                .prepare_cached(values_statement(chunk_size))
+                .await
+                .map_err(|e| ("prepare", e.into()))?;
 
-        let update_stmt = match client.prepare_cached(values_statement(chunk_size)).await {
-            Ok(stmt) => stmt,
-            Err(e) => {
-                record_batch_error("prepare");
-                tracing::error!(chunk_size, error = %e, "prepare failed");
-                return;
-            }
-        };
-
-        let depositors = depositor_indices(&chunk);
-        let result: Result<(), ApiError> = async {
-            if !depositors.is_empty() {
-                // Lock the depositing members' rows, fold deposits into
-                // their bank, and write everything with the one member
-                // UPDATE, all in one transaction.
-                let transaction = client.transaction().await?;
-                apply_deposits(&transaction, &mut chunk, &depositors).await?;
-                execute_member_update(&transaction, &update_stmt, &chunk).await?;
-                transaction.commit().await?;
-            } else {
-                execute_member_update(&client, &update_stmt, &chunk).await?;
-            }
-            Ok(())
+            write_chunk(&mut client, &update_stmt, &mut chunk)
+                .await
+                .map_err(|e| ("bulk_update", e))
         }
         .await;
 
-        if let Err(e) = result {
-            record_batch_error("bulk_update");
-            tracing::error!(chunk_size, error = %e, "bulk update failed");
+        if let Err((stage, e)) = result {
+            record_batch_error(stage);
+            tracing::error!(chunk_size, stage, error = %e, "chunk write failed");
         }
     }
     .instrument(span)
     .await
+}
+
+async fn write_chunk(
+    client: &mut deadpool_postgres::Client,
+    update_stmt: &tokio_postgres::Statement,
+    chunk: &mut [GroupMember],
+) -> Result<(), ApiError> {
+    let depositors = depositor_indices(chunk);
+    if depositors.is_empty() {
+        return execute_member_update(&*client, update_stmt, chunk).await;
+    }
+    // Lock the depositing members' rows, fold deposits into their bank, and
+    // write everything with the one member UPDATE, all in one transaction.
+    let transaction = client.transaction().await?;
+    apply_deposits(&transaction, chunk, &depositors).await?;
+    execute_member_update(&transaction, update_stmt, chunk).await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 async fn execute_member_update<C: deadpool_postgres::GenericClient>(
@@ -547,44 +545,44 @@ FOR UPDATE"#,
 
 /// Write coalesced shared-bank updates in one atomic set-based UPDATE.
 /// coalesce_shared_bank_updates yields at most one entry per group, so each
-/// target row matches exactly one UNNEST row.
+/// target row matches exactly one UNNEST row. Empty `updates` is a no-op.
 async fn process_shared_bank_updates(
     pool: &Pool,
     updates: &[(i64, Vec<i32>)],
 ) -> Result<(), ApiError> {
-    let span = crate::child_span!("update_batcher.shared_bank", group_count = updates.len());
-    async move {
-        if updates.is_empty() {
-            return Ok(());
-        }
-
-        let group_ids: Vec<i64> = updates.iter().map(|(group_id, _)| *group_id).collect();
-        let total_len = updates.iter().map(|(_, bank)| bank.len()).sum();
-        let mut banks = FlatBanks::with_capacity(updates.len(), total_len);
-        for (_, bank) in updates {
-            banks.push(bank);
-        }
-
-        let client = pool.get().await?;
-        let stmt = client.prepare_cached(SET_SHARED_BANKS_SQL).await?;
-
-        client
-            .execute(
-                &stmt,
-                &[
-                    &group_ids,
-                    &SHARED_MEMBER,
-                    &banks.flat,
-                    &banks.starts,
-                    &banks.ends,
-                ],
-            )
-            .await
-            .map_err(ApiError::UpdateGroupMemberError)?;
-
-        Ok(())
+    if updates.is_empty() {
+        return Ok(());
     }
-    .instrument(span)
+    traced(
+        crate::child_span!("update_batcher.shared_bank", group_count = updates.len()),
+        async move {
+            let group_ids: Vec<i64> = updates.iter().map(|(group_id, _)| *group_id).collect();
+            let total_len = updates.iter().map(|(_, bank)| bank.len()).sum();
+            let mut banks = FlatBanks::with_capacity(updates.len(), total_len);
+            for (_, bank) in updates {
+                banks.push(bank);
+            }
+
+            let client = pool.get().await?;
+            let stmt = client.prepare_cached(SET_SHARED_BANKS_SQL).await?;
+
+            client
+                .execute(
+                    &stmt,
+                    &[
+                        &group_ids,
+                        &SHARED_MEMBER,
+                        &banks.flat,
+                        &banks.starts,
+                        &banks.ends,
+                    ],
+                )
+                .await
+                .map_err(ApiError::UpdateGroupMemberError)?;
+
+            Ok(())
+        },
+    )
     .await
 }
 
