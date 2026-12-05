@@ -3,7 +3,7 @@ use crate::error::ApiError;
 use crate::models::{GroupMember, SHARED_MEMBER};
 use crate::telemetry::metrics;
 use chrono::{DateTime, Utc};
-use deadpool_postgres::{Client, Pool};
+use deadpool_postgres::Pool;
 use futures_util::stream::{self, StreamExt};
 use opentelemetry::KeyValue;
 use std::collections::HashMap;
@@ -284,31 +284,31 @@ fn merge_group_member(older: &mut GroupMember, newer: &GroupMember) {
     older.group_id = newer.group_id;
 }
 
-/// Convert an int4 array to PostgreSQL text array format: `[1, 2, 3]`
-/// becomes `"{1,2,3}"`. Used for bank updates, where int4[] values are
-/// passed as text[] and cast to int4[] in the SQL SET clause.
-fn int4_array_to_text(v: &[i32]) -> String {
-    use std::fmt::Write;
+/// Set `bank` for each (group_id, member_name, start, end) row. All banks are
+/// sent as one binary int4[] ($3) and each row takes its slice [start:end].
+/// This avoids text-encoding banks in Rust and parsing them in Postgres.
+const BULK_SET_BANKS_SQL: &str = r#"UPDATE groupironman.members AS a
+SET bank = ($3::int4[])[t.s:t.e], bank_last_update = NOW()
+FROM UNNEST($1::int8[], $2::text[], $4::int4[], $5::int4[]) AS t(group_id, member_name, s, e)
+WHERE a.group_id = t.group_id AND a.member_name = t.member_name::citext"#;
 
-    // Up to 11 chars per i32 plus a comma; most item ids/quantities are shorter.
-    let mut out = String::with_capacity(2 + v.len() * 7);
-    out.push('{');
-    for (i, n) in v.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        // Writing to a String cannot fail.
-        let _ = write!(out, "{n}");
-    }
-    out.push('}');
-    out
+/// Banks packed for BULK_SET_BANKS_SQL: one flat array plus 1-based
+/// inclusive bounds per bank. An empty bank gets start = end + 1, which
+/// Postgres slices to an empty array.
+#[derive(Default)]
+struct FlatBanks {
+    flat: Vec<i32>,
+    starts: Vec<i32>,
+    ends: Vec<i32>,
 }
 
-/// Set `bank` for each (group_id, member_name, bank-as-text) row.
-const BULK_SET_BANKS_SQL: &str = r#"UPDATE groupironman.members AS a
-SET bank = t.new_bank::int4[], bank_last_update = NOW()
-FROM UNNEST($1::int8[], $2::text[], $3::text[]) AS t(group_id, member_name, new_bank)
-WHERE a.group_id = t.group_id AND a.member_name = t.member_name::citext"#;
+impl FlatBanks {
+    fn push(&mut self, bank: &[i32]) {
+        self.starts.push(self.flat.len() as i32 + 1);
+        self.flat.extend_from_slice(bank);
+        self.ends.push(self.flat.len() as i32);
+    }
+}
 
 static VALUES_STATEMENTS: OnceLock<HashMap<usize, String>> = OnceLock::new();
 
@@ -388,7 +388,7 @@ fn record_batch_error(stage: &'static str) {
         .add(1, &[KeyValue::new("stage", stage)]);
 }
 
-async fn process_chunk(pool: &Pool, chunk: Vec<GroupMember>) {
+async fn process_chunk(pool: &Pool, mut chunk: Vec<GroupMember>) {
     let span = crate::child_span!(
         "update_batcher.chunk",
         chunk_size = chunk.len(),
@@ -396,7 +396,6 @@ async fn process_chunk(pool: &Pool, chunk: Vec<GroupMember>) {
     );
     async move {
         let chunk_size = chunk.len();
-        let buffer: &[GroupMember] = &chunk;
 
         let mut client = match pool.get().await {
             Ok(client) => client,
@@ -416,184 +415,140 @@ async fn process_chunk(pool: &Pool, chunk: Vec<GroupMember>) {
             }
         };
 
-        let interacting_storage: Vec<Option<String>> = buffer
-            .iter()
-            .map(|member_data| serialize_serde(&member_data.interacting).unwrap_or_default())
-            .collect();
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-            Vec::with_capacity(COLUMNS_PER_ROW * chunk_size);
-        for (index, member_data) in buffer.iter().enumerate() {
-            params.push(&member_data.group_id);
-            params.push(&member_data.name);
-            params.push(&member_data.stats);
-            params.push(&member_data.coordinates);
-            params.push(&member_data.skills);
-            params.push(&member_data.quests);
-            params.push(&member_data.inventory);
-            params.push(&member_data.equipment);
-            params.push(&member_data.bank);
-            params.push(&member_data.rune_pouch);
-            params.push(&interacting_storage[index]);
-            params.push(&member_data.seed_vault);
-            params.push(&member_data.diary_vars);
-            params.push(&member_data.collection_log_v2);
-            params.push(&member_data.potion_storage);
+        let has_deposits = !validate_deposits(&chunk).is_empty();
+        let result: Result<(), ApiError> = async {
+            if has_deposits {
+                // Lock the depositing members' rows, fold deposits into
+                // their bank, and write everything with the one member
+                // UPDATE, all in one transaction.
+                let transaction = client.transaction().await?;
+                apply_deposits(&transaction, &mut chunk).await?;
+                execute_member_update(&transaction, &update_stmt, &chunk).await?;
+                transaction.commit().await?;
+            } else {
+                execute_member_update(&client, &update_stmt, &chunk).await?;
+            }
+            Ok(())
         }
+        .await;
 
-        if let Err(e) = client.execute(&update_stmt, &params).await {
+        if let Err(e) = result {
             record_batch_error("bulk_update");
             tracing::error!(chunk_size, error = %e, "bulk update failed");
-            // Skip deposits: applying them without the member rows would
-            // leave bank rows out of step with member rows.
-            return;
-        }
-
-        // Process deposit side effects in one transaction per chunk. Deposits
-        // are batched into a single SELECT FOR UPDATE + batch UPDATE in
-        // deterministic (group_id, member_name) order.
-        //
-        // Retry/idempotency: the bulk member update (UNNEST) is already committed
-        // before this transaction begins. If this transaction fails and the client
-        // retries the update, deposits will be re-applied (additive merge — NOT
-        // idempotent on retry). This matches the previous per-member behavior.
-        // Shared-bank updates are handled separately at the batch level after all
-        // chunks complete (last-write-wins — idempotent on retry).
-        if let Err(e) = process_bank_side_effects(&mut client, buffer).await {
-            record_batch_error("bank_side_effects");
-            tracing::error!(chunk_size, error = %e, "bank side effects failed");
         }
     }
     .instrument(span)
     .await
 }
 
-/// Process deposit side effects for a chunk in one transaction.
-///
-/// Deposits are batched: one SELECT FOR UPDATE retrieves all affected member
-/// banks, deposits are merged in memory with i64 accumulation for overflow
-/// safety, then one set-based UPDATE writes all modified banks.
-///
-/// Lock ordering: member bank rows are locked via SELECT FOR UPDATE in
-/// (group_id, member_name) order (the chunk is pre-sorted). No parallel
-/// operations touch the same row within this function. Shared-bank updates
-/// are handled separately at the batch level.
-async fn process_bank_side_effects(
-    client: &mut Client,
-    chunk: &[GroupMember],
+async fn execute_member_update<C: deadpool_postgres::GenericClient>(
+    client: &C,
+    stmt: &tokio_postgres::Statement,
+    buffer: &[GroupMember],
 ) -> Result<(), ApiError> {
-    let span = crate::child_span!("update_batcher.bank_side_effects");
-    async move {
-        let deposit_members = validate_deposits(chunk);
+    let interacting_storage: Vec<Option<String>> = buffer
+        .iter()
+        .map(|member_data| serialize_serde(&member_data.interacting).unwrap_or_default())
+        .collect();
+    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+        Vec::with_capacity(COLUMNS_PER_ROW * buffer.len());
+    for (index, member_data) in buffer.iter().enumerate() {
+        params.push(&member_data.group_id);
+        params.push(&member_data.name);
+        params.push(&member_data.stats);
+        params.push(&member_data.coordinates);
+        params.push(&member_data.skills);
+        params.push(&member_data.quests);
+        params.push(&member_data.inventory);
+        params.push(&member_data.equipment);
+        params.push(&member_data.bank);
+        params.push(&member_data.rune_pouch);
+        params.push(&interacting_storage[index]);
+        params.push(&member_data.seed_vault);
+        params.push(&member_data.diary_vars);
+        params.push(&member_data.collection_log_v2);
+        params.push(&member_data.potion_storage);
+    }
+    client.execute(stmt, &params).await?;
+    Ok(())
+}
 
-        if deposit_members.is_empty() {
-            return Ok(());
-        }
+/// Lock the bank rows of members with deposits (SELECT FOR UPDATE, in the
+/// chunk's sorted order) and replace each such member's `bank` field with
+/// its bank plus the deposits. The base is the bank uploaded in this batch
+/// if there is one, else the stored bank.
+async fn apply_deposits(
+    transaction: &deadpool_postgres::Transaction<'_>,
+    chunk: &mut [GroupMember],
+) -> Result<(), ApiError> {
+    let (group_ids, member_names): (Vec<i64>, Vec<String>) = validate_deposits(chunk)
+        .iter()
+        .map(|(m, _)| (m.group_id.unwrap_or(0), m.name.clone()))
+        .unzip();
 
-        let transaction = client.transaction().await?;
-
-        // --- Deposits: batch SELECT FOR UPDATE + batch UPDATE ---
-
-        let group_ids: Vec<Option<i64>> = deposit_members.iter().map(|(m, _)| m.group_id).collect();
-        let member_names: Vec<&str> = deposit_members
-            .iter()
-            .map(|(m, _)| m.name.as_str())
-            .collect();
-
-        let select_stmt = transaction
-            .prepare_cached(
-                r#"SELECT a.group_id, t.member_name, a.bank
+    let select_stmt = transaction
+        .prepare_cached(
+            r#"SELECT a.group_id, t.member_name, a.bank
 FROM groupironman.members a
 JOIN UNNEST($1::int8[], $2::text[]) AS t(group_id, member_name)
 ON a.group_id = t.group_id AND a.member_name = t.member_name::citext
 FOR UPDATE"#,
-            )
-            .await?;
+        )
+        .await?;
+    let rows = transaction
+        .query(&select_stmt, &[&group_ids, &member_names])
+        .await?;
 
-        let rows = transaction
-            .query(&select_stmt, &[&group_ids, &member_names])
-            .await?;
-
-        // Banks keyed by the request's spelling of the name (t.member_name),
-        // so the lookup below matches exactly. Dedup guarantees each member
-        // appears at most once in the chunk.
-        let mut bank_map: HashMap<(i64, String), Vec<i32>> = HashMap::new();
-        for row in &rows {
-            let group_id: i64 = row.try_get("group_id")?;
-            let member_name: String = row.try_get("member_name")?;
-            let bank: Option<Vec<i32>> = row.try_get("bank").ok();
-            bank_map.insert((group_id, member_name), bank.unwrap_or_default());
-        }
-
-        // Merge deposits into banks in memory with i64 accumulation for
-        // integer overflow protection, then build batch UPDATE arrays.
-        let mut update_group_ids: Vec<i64> = Vec::with_capacity(deposit_members.len());
-        let mut update_member_names: Vec<&str> = Vec::with_capacity(deposit_members.len());
-        let mut update_banks: Vec<String> = Vec::with_capacity(deposit_members.len());
-
-        for (member_data, deposited) in &deposit_members {
-            let group_id = member_data.group_id.unwrap_or(0);
-
-            // No row means the member does not exist (or was removed). Skip
-            // it: starting from an empty bank would write a bank made only
-            // of the deposited items.
-            let Some(mut bank) = bank_map.remove(&(group_id, member_data.name.clone())) else {
-                tracing::warn!(
-                    group_id,
-                    member_name = %member_data.name,
-                    "deposit for unknown member skipped",
-                );
-                continue;
-            };
-
-            // Build deposit quantity map with i64 accumulation for overflow safety
-            let mut deposited_map: HashMap<i32, i64> = HashMap::new();
-            for pair in deposited.chunks_exact(2) {
-                let qty = deposited_map.entry(pair[0]).or_insert(0);
-                *qty = qty.saturating_add(pair[1] as i64);
-            }
-
-            // Merge deposited quantities into existing bank items
-            for i in (0..bank.len()).step_by(2) {
-                if i + 1 >= bank.len() {
-                    break;
-                }
-                let item_id = bank[i];
-                if let Some(dep) = deposited_map.remove(&item_id) {
-                    let new_qty = (bank[i + 1] as i64).saturating_add(dep);
-                    bank[i + 1] = new_qty as i32;
-                }
-            }
-
-            // Add remaining deposited items as new bank entries (sorted for deterministic order)
-            let mut remaining: Vec<_> = deposited_map.into_iter().collect();
-            remaining.sort_by_key(|&(item_id, _)| item_id);
-            for (item_id, qty) in remaining {
-                if item_id != 0 && qty > 0 {
-                    bank.push(item_id);
-                    bank.push(qty as i32);
-                }
-            }
-
-            update_group_ids.push(group_id);
-            update_member_names.push(member_data.name.as_str());
-            update_banks.push(int4_array_to_text(&bank));
-        }
-
-        if !update_group_ids.is_empty() {
-            let update_stmt = transaction.prepare_cached(BULK_SET_BANKS_SQL).await?;
-
-            let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
-                [&update_group_ids, &update_member_names, &update_banks];
-
-            transaction.execute(&update_stmt, &params).await?;
-        }
-
-        transaction.commit().await?;
-
-        Ok(())
+    let mut bank_map: HashMap<(i64, String), Vec<i32>> = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let group_id: i64 = row.try_get("group_id")?;
+        let member_name: String = row.try_get("member_name")?;
+        let bank: Option<Vec<i32>> = row.try_get("bank").ok();
+        bank_map.insert((group_id, member_name), bank.unwrap_or_default());
     }
-    .instrument(span)
-    .await
+
+    for member in chunk.iter_mut() {
+        let Some(deposited) = member.deposited.as_deref() else {
+            continue;
+        };
+        if deposited.is_empty() || deposited.len() % 2 != 0 {
+            continue;
+        }
+        let group_id = member.group_id.unwrap_or(0);
+        let Some(stored) = bank_map.remove(&(group_id, member.name.clone())) else {
+            tracing::warn!(
+                group_id,
+                member_name = %member.name,
+                "deposit for unknown member skipped",
+            );
+            continue;
+        };
+        let mut bank = member.bank.take().unwrap_or(stored);
+
+        let mut deposited_map: HashMap<i32, i64> = HashMap::new();
+        for pair in deposited.chunks_exact(2) {
+            let qty = deposited_map.entry(pair[0]).or_insert(0);
+            *qty = qty.saturating_add(pair[1] as i64);
+        }
+        for i in (0..bank.len()).step_by(2) {
+            if i + 1 >= bank.len() {
+                break;
+            }
+            if let Some(dep) = deposited_map.remove(&bank[i]) {
+                bank[i + 1] = (bank[i + 1] as i64).saturating_add(dep) as i32;
+            }
+        }
+        let mut remaining: Vec<_> = deposited_map.into_iter().collect();
+        remaining.sort_by_key(|&(item_id, _)| item_id);
+        for (item_id, qty) in remaining {
+            if item_id != 0 && qty > 0 {
+                bank.push(item_id);
+                bank.push(qty as i32);
+            }
+        }
+        member.bank = Some(bank);
+    }
+    Ok(())
 }
 
 /// Write coalesced shared-bank updates in one atomic set-based UPDATE.
@@ -611,16 +566,19 @@ async fn process_shared_bank_updates(
 
         let group_ids: Vec<i64> = updates.iter().map(|(group_id, _)| *group_id).collect();
         let names = vec![SHARED_MEMBER; updates.len()];
-        let banks: Vec<String> = updates
-            .iter()
-            .map(|(_, bank)| int4_array_to_text(bank))
-            .collect();
+        let mut banks = FlatBanks::default();
+        for (_, bank) in updates {
+            banks.push(bank);
+        }
 
         let client = pool.get().await?;
         let stmt = client.prepare_cached(BULK_SET_BANKS_SQL).await?;
 
         client
-            .execute(&stmt, &[&group_ids, &names, &banks])
+            .execute(
+                &stmt,
+                &[&group_ids, &names, &banks.flat, &banks.starts, &banks.ends],
+            )
             .await
             .map_err(ApiError::UpdateGroupMemberError)?;
 
@@ -849,23 +807,6 @@ mod tests {
         merge_group_member(&mut older, &newer);
         assert_eq!(older.name, "new_name");
         assert_eq!(older.group_id, Some(2));
-    }
-
-    // -- int4_array_to_text --
-
-    #[test]
-    fn test_int4_array_to_text_some() {
-        assert_eq!(int4_array_to_text(&[1, 2, 3]), "{1,2,3}");
-    }
-
-    #[test]
-    fn test_int4_array_to_text_empty() {
-        assert_eq!(int4_array_to_text(&[]), "{}");
-    }
-
-    #[test]
-    fn test_int4_array_to_text_negative_values() {
-        assert_eq!(int4_array_to_text(&[-1, 0, 42]), "{-1,0,42}");
     }
 
     // -- deduplicate_batch --
