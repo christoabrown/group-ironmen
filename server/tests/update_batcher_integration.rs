@@ -45,6 +45,39 @@ async fn create_test_pool() -> Pool {
         .expect("failed to create test pool")
 }
 
+/// Create a group with the given members using the server's own
+/// create_group (which also adds the SHARED_MEMBER row); return its id.
+async fn create_group_with_members(
+    client: &mut Object,
+    name: &str,
+    token: &str,
+    members: &[&str],
+) -> i64 {
+    let create_group = CreateGroup {
+        name: name.to_string(),
+        member_names: members.iter().map(|m| m.to_string()).collect(),
+        captcha_response: String::new(),
+        token: token.to_string(),
+    };
+    db::create_group(client, &create_group)
+        .await
+        .expect("failed to create group");
+    db::get_group(client, name, token)
+        .await
+        .expect("failed to get group id")
+}
+
+/// Overwrite a member's bank directly in the database.
+async fn set_bank(client: &Object, group_id: i64, member_name: &str, bank: &[i32]) {
+    client
+        .execute(
+            "UPDATE groupironman.members SET bank = $3 WHERE group_id=$1 AND member_name=$2",
+            &[&group_id, &member_name, &bank],
+        )
+        .await
+        .expect("failed to set bank");
+}
+
 /// Set up a clean schema and a test group with members.
 /// Returns (pool, group_id).
 async fn setup_test_group(pool: &Pool) -> i64 {
@@ -79,22 +112,13 @@ async fn setup_test_group(pool: &Pool) -> i64 {
         .await
         .expect("failed to update schema");
 
-    // Create a test group with members using the server's own create_group
-    // function (also creates the SHARED_MEMBER row automatically)
-    let create_group = CreateGroup {
-        name: "test_group".to_string(),
-        member_names: vec!["alice".to_string(), "bob".to_string(), "carol".to_string()],
-        captcha_response: String::new(),
-        token: "test_token".to_string(),
-    };
-    db::create_group(&mut client, &create_group)
-        .await
-        .expect("failed to create test group");
-    let group_id = db::get_group(&client, "test_group", "test_token")
-        .await
-        .expect("failed to get test group id");
-
-    group_id
+    create_group_with_members(
+        &mut client,
+        "test_group",
+        "test_token",
+        &["alice", "bob", "carol"],
+    )
+    .await
 }
 
 fn make_member(group_id: Option<i64>, name: &str) -> GroupMember {
@@ -244,13 +268,7 @@ async fn test_concurrent_deposits_accumulate_correctly() {
 
     // Set initial bank for alice
     let client = pool.get().await.expect("failed to get client");
-    client
-        .execute(
-            "UPDATE groupironman.members SET bank = ARRAY[10, 5]::int4[] WHERE group_id=$1 AND member_name=$2",
-            &[&group_id, &"alice"],
-        )
-        .await
-        .expect("failed to set initial bank");
+    set_bank(&client, group_id, "alice", &[10, 5]).await;
 
     let (tx, mut notify_rx) = spawn_worker(&pool);
 
@@ -283,6 +301,73 @@ async fn test_concurrent_deposits_accumulate_correctly() {
         alice.last_updated.is_some(),
         "last_updated should be set after deposit"
     );
+
+    drop(tx);
+}
+
+/// The plugin may send a member name whose casing differs from the stored
+/// name. member_name is citext, so the database matches it; the deposit merge
+/// must too, or it starts from an empty bank and wipes the existing items.
+#[tokio::test]
+async fn test_deposit_with_different_name_casing_preserves_bank() {
+    let _guard = TEST_MUTEX.lock().await;
+    let pool = create_test_pool().await;
+    let group_id = setup_test_group(&pool).await;
+
+    let client = pool.get().await.expect("failed to get client");
+    set_bank(&client, group_id, "alice", &[10, 5, 20, 8]).await;
+
+    let (tx, mut notify_rx) = spawn_worker(&pool);
+
+    // Stored name is "alice"; the update arrives as "Alice".
+    let mut deposit = make_member(Some(group_id), "Alice");
+    deposit.deposited = Some(vec![10, 3, 30, 4]);
+    tx.send(deposit).await.unwrap();
+
+    notify_rx.recv().await.expect("worker should process batch");
+
+    let alice = get_member_from_db(&client, group_id, "alice").await;
+    let bank_map = bank_to_map(alice.bank.unwrap_or_default());
+    assert_eq!(bank_map.get(&10), Some(&8), "item 10 should be 5 + 3 = 8");
+    assert_eq!(
+        bank_map.get(&20),
+        Some(&8),
+        "item 20 had no deposit and must be preserved"
+    );
+    assert_eq!(bank_map.get(&30), Some(&4), "item 30 should be added");
+    assert_eq!(bank_map.len(), 3);
+
+    drop(tx);
+}
+
+/// Two updates for the same member that differ only in name casing are the
+/// same row; both deposits must be applied to it.
+#[tokio::test]
+async fn test_deposits_with_mixed_name_casing_same_batch_accumulate() {
+    let _guard = TEST_MUTEX.lock().await;
+    let pool = create_test_pool().await;
+    let group_id = setup_test_group(&pool).await;
+
+    let client = pool.get().await.expect("failed to get client");
+    set_bank(&client, group_id, "alice", &[10, 5]).await;
+
+    let (tx, mut notify_rx) = spawn_worker(&pool);
+
+    let mut deposit1 = make_member(Some(group_id), "alice");
+    deposit1.deposited = Some(vec![10, 3, 20, 7]);
+    let mut deposit2 = make_member(Some(group_id), "ALICE");
+    deposit2.deposited = Some(vec![10, 2, 30, 5]);
+
+    tx.send(deposit1).await.unwrap();
+    tx.send(deposit2).await.unwrap();
+
+    notify_rx.recv().await.expect("worker should process batch");
+
+    let alice = get_member_from_db(&client, group_id, "alice").await;
+    let bank_map = bank_to_map(alice.bank.unwrap_or_default());
+    assert_eq!(bank_map.get(&10), Some(&10), "item 10 should be 5 + 3 + 2");
+    assert_eq!(bank_map.get(&20), Some(&7));
+    assert_eq!(bank_map.get(&30), Some(&5));
 
     drop(tx);
 }
@@ -469,13 +554,7 @@ async fn test_bank_overwrite_and_deposit_same_batch() {
 
     // Set an initial bank so we can verify the overwrite replaces it
     let client = pool.get().await.expect("failed to get client");
-    client
-        .execute(
-            "UPDATE groupironman.members SET bank = ARRAY[99, 99, 88, 88]::int4[] WHERE group_id=$1 AND member_name=$2",
-            &[&group_id, &"alice"],
-        )
-        .await
-        .expect("failed to set initial bank");
+    set_bank(&client, group_id, "alice", &[99, 99, 88, 88]).await;
 
     let (tx, mut notify_rx) = spawn_worker(&pool);
 
@@ -825,20 +904,14 @@ async fn test_shared_bank_no_deadlock_different_groups() {
     let pool = create_test_pool().await;
     let group_id_1 = setup_test_group(&pool).await;
 
-    // Create a second group using the server's create_group function
     let mut client = pool.get().await.expect("failed to get client");
-    let create_group_2 = CreateGroup {
-        name: "test_group_2".to_string(),
-        member_names: vec!["dave".to_string(), "eve".to_string()],
-        captcha_response: String::new(),
-        token: "test_token_2".to_string(),
-    };
-    db::create_group(&mut client, &create_group_2)
-        .await
-        .expect("failed to create second test group");
-    let group_id_2 = db::get_group(&client, "test_group_2", "test_token_2")
-        .await
-        .expect("failed to get second test group id");
+    let group_id_2 = create_group_with_members(
+        &mut client,
+        "test_group_2",
+        "test_token_2",
+        &["dave", "eve"],
+    )
+    .await;
 
     let (tx, mut notify_rx) = spawn_worker(&pool);
 
@@ -865,6 +938,118 @@ async fn test_shared_bank_no_deadlock_different_groups() {
     let shared2 = get_member_from_db(&client, group_id_2, SHARED_MEMBER).await;
     assert_eq!(shared1.bank, Some(vec![100, 200]));
     assert_eq!(shared2.bank, Some(vec![300, 400]));
+
+    drop(tx);
+}
+
+/// All groups' shared banks are written by one UPDATE. Each group must get
+/// its own bank, and members' personal banks must not be touched.
+#[tokio::test]
+async fn test_shared_bank_many_groups_same_batch() {
+    let _guard = TEST_MUTEX.lock().await;
+    let pool = create_test_pool().await;
+    let first_group = setup_test_group(&pool).await;
+
+    let mut client = pool.get().await.expect("failed to get client");
+    let mut group_ids = vec![first_group];
+    for i in 0..9 {
+        let gid = create_group_with_members(
+            &mut client,
+            &format!("shared_group_{i}"),
+            &format!("shared_token_{i}"),
+            &["member"],
+        )
+        .await;
+        group_ids.push(gid);
+    }
+
+    // A personal bank that must survive the shared-bank write.
+    set_bank(&client, first_group, "alice", &[1, 1]).await;
+
+    let (tx, mut notify_rx) = spawn_worker(&pool);
+
+    for (i, &gid) in group_ids.iter().enumerate() {
+        let name = if gid == first_group { "bob" } else { "member" };
+        let mut update = make_member(Some(gid), name);
+        let item = 1000 + i as i32;
+        update.shared_bank = Some(vec![item, item * 2]);
+        tx.send(update).await.unwrap();
+    }
+
+    notify_rx.recv().await.expect("worker should process batch");
+
+    for (i, &gid) in group_ids.iter().enumerate() {
+        let shared = get_member_from_db(&client, gid, SHARED_MEMBER).await;
+        let item = 1000 + i as i32;
+        assert_eq!(
+            shared.bank,
+            Some(vec![item, item * 2]),
+            "group {gid} should have its own shared bank"
+        );
+    }
+
+    let alice = get_member_from_db(&client, first_group, "alice").await;
+    assert_eq!(
+        alice.bank,
+        Some(vec![1, 1]),
+        "personal bank must not change"
+    );
+    let bob = get_member_from_db(&client, first_group, "bob").await;
+    assert_eq!(bob.bank, None, "sender's personal bank must not be set");
+
+    drop(tx);
+}
+
+/// A shared-bank update for a group with no rows matches nothing in the
+/// UPDATE; it must not stop the other groups' shared banks being written.
+#[tokio::test]
+async fn test_shared_bank_unknown_group_does_not_block_others() {
+    let _guard = TEST_MUTEX.lock().await;
+    let pool = create_test_pool().await;
+    let group_id = setup_test_group(&pool).await;
+
+    let (tx, mut notify_rx) = spawn_worker(&pool);
+
+    let mut unknown = make_member(Some(group_id + 100_000), "ghost");
+    unknown.shared_bank = Some(vec![5, 5]);
+    let mut known = make_member(Some(group_id), "alice");
+    known.shared_bank = Some(vec![6, 6]);
+
+    tx.send(unknown).await.unwrap();
+    tx.send(known).await.unwrap();
+    notify_rx.recv().await.expect("worker should process batch");
+
+    let client = pool.get().await.expect("failed to get client");
+    let shared = get_member_from_db(&client, group_id, SHARED_MEMBER).await;
+    assert_eq!(shared.bank, Some(vec![6, 6]));
+
+    drop(tx);
+}
+
+/// An empty shared bank must be stored as an empty array, not NULL, and
+/// must replace the previous contents.
+#[tokio::test]
+async fn test_shared_bank_empty_replaces_existing() {
+    let _guard = TEST_MUTEX.lock().await;
+    let pool = create_test_pool().await;
+    let group_id = setup_test_group(&pool).await;
+
+    let client = pool.get().await.expect("failed to get client");
+    set_bank(&client, group_id, SHARED_MEMBER, &[10, 20]).await;
+
+    let (tx, mut notify_rx) = spawn_worker(&pool);
+
+    let mut alice = make_member(Some(group_id), "alice");
+    alice.shared_bank = Some(vec![]);
+    tx.send(alice).await.unwrap();
+    notify_rx.recv().await.expect("worker should process batch");
+
+    let shared = get_member_from_db(&client, group_id, SHARED_MEMBER).await;
+    assert_eq!(
+        shared.bank,
+        Some(vec![]),
+        "empty shared bank should be stored as {{}}"
+    );
 
     drop(tx);
 }
