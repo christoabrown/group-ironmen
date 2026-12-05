@@ -1,14 +1,14 @@
 use server::auth_middleware::AuthenticateMiddlewareFactory;
 use server::authed;
 use server::config::Config;
+use server::cors;
 use server::db;
 use server::models;
 use server::telemetry;
 use server::unauthed;
 use server::update_batcher;
 
-use actix_cors::Cors;
-use actix_web::{http::header, middleware, web, App, HttpServer};
+use actix_web::{middleware, web, App, HttpServer};
 use deadpool_postgres::Pool;
 use opentelemetry::KeyValue;
 use tokio::sync::mpsc;
@@ -64,20 +64,9 @@ async fn main() -> std::io::Result<()> {
             .service(authed::get_skill_data)
             .service(authed::get_collection_log);
         let json_config = web::JsonConfig::default().limit(100000);
-        let cors = Cors::default()
-            .allow_any_origin()
-            .send_wildcard()
-            .allowed_methods(vec!["GET", "POST", "DELETE", "PUT", "OPTIONS"])
-            .allowed_headers(vec![
-                header::AUTHORIZATION,
-                header::ACCEPT,
-                header::CONTENT_TYPE,
-                header::CONTENT_LENGTH,
-            ])
-            .max_age(3600);
         App::new()
             .wrap(middleware::Compress::default())
-            .wrap(cors)
+            .wrap(middleware::from_fn(cors::middleware))
             .wrap(middleware::from_fn(telemetry::http_middleware))
             .app_data(web::PayloadConfig::new(100000))
             .app_data(json_config)

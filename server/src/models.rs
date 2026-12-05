@@ -93,7 +93,7 @@ pub struct CreateGroup {
     pub token: String,
 }
 fn default_token() -> String {
-    uuid::Uuid::new_v4().hyphenated().to_string()
+    crate::crypto::random_uuid_v4()
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

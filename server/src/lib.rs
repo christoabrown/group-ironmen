@@ -1,6 +1,7 @@
 pub mod auth_middleware;
 pub mod authed;
 pub mod config;
+pub mod cors;
 pub mod crypto;
 pub mod db;
 pub mod error;

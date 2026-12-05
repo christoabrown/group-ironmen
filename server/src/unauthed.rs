@@ -4,17 +4,25 @@ use crate::error::ApiError;
 use crate::models::{CaptchaVerifyResponse, CreateGroup, GEPrices, WikiGEPrices};
 use crate::telemetry;
 use crate::validators::valid_name;
-use actix_web::{get, post, web, Error, HttpResponse};
-use arc_swap::{ArcSwap, ArcSwapAny};
+use actix_web::{get, post, web, web::Bytes, Error, HttpResponse};
 use deadpool_postgres::{Client, Pool};
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::RwLock;
 use std::time::Duration;
 use tokio::{task, time};
 use tracing::Instrument;
 
-static GE_PRICES: LazyLock<ArcSwapAny<Arc<String>>> =
-    LazyLock::new(|| ArcSwap::from(Arc::new(String::default())));
+/// Latest prices as serialized JSON. Replaced every few hours; cloning
+/// `Bytes` only bumps a reference count, so readers hold the lock briefly.
+static GE_PRICES: RwLock<Bytes> = RwLock::new(Bytes::new());
+
+fn store_ge_prices(json: String) {
+    *GE_PRICES.write().unwrap_or_else(|e| e.into_inner()) = Bytes::from(json);
+}
+
+fn load_ge_prices() -> Bytes {
+    GE_PRICES.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub async fn fetch_latest_prices() -> Result<WikiGEPrices, ApiError> {
     let wiki_ge_prices = task::spawn_blocking(|| {
         ureq::get("https://prices.runescape.wiki/api/v1/osrs/latest")
@@ -50,7 +58,7 @@ pub async fn update_ge_prices() -> Result<(), ApiError> {
         ge_prices.insert(item_id, avg_ge_price);
     }
 
-    GE_PRICES.store(Arc::new(serde_json::to_string(&ge_prices)?));
+    store_ge_prices(serde_json::to_string(&ge_prices)?);
 
     Ok(())
 }
@@ -131,8 +139,15 @@ async fn run_skills_jobs(db_pool: &Pool) {
 
 #[get("/ge-prices")]
 pub async fn get_ge_prices() -> Result<HttpResponse, Error> {
-    let ge_prices_opt = GE_PRICES.load();
-    let res: String = (**ge_prices_opt).clone();
+    let res = load_ge_prices();
+    // Nothing has been fetched yet (fresh start or the wiki is down). Don't
+    // hand out an empty body under a day-long public cache lifetime.
+    if res.is_empty() {
+        return Ok(HttpResponse::ServiceUnavailable()
+            .append_header(("Cache-Control", "no-store"))
+            .append_header(("Retry-After", "60"))
+            .body("GE prices not loaded yet"));
+    }
 
     Ok(HttpResponse::Ok()
         .append_header(("Cache-Control", "public, max-age=86400"))
@@ -206,4 +221,43 @@ pub async fn create_group(
 #[get("captcha-enabled")]
 pub async fn captcha_enabled(config: web::Data<Config>) -> Result<HttpResponse, Error> {
     Ok(HttpResponse::Ok().json(&config.hcaptcha))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{
+        http::{header, StatusCode},
+        test, App,
+    };
+
+    #[actix_web::test]
+    async fn ge_prices_serves_latest_stored_json() {
+        let app = test::init_service(App::new().service(get_ge_prices)).await;
+        let get = || test::TestRequest::get().uri("/ge-prices").to_request();
+
+        let res = test::call_service(&app, get()).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        store_ge_prices(r#"{"4151":1500000}"#.to_owned());
+        let res = test::call_service(&app, get()).await;
+        assert!(res.status().is_success());
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=86400"
+        );
+        assert_eq!(test::read_body(res).await, r#"{"4151":1500000}"#);
+
+        store_ge_prices(r#"{"4151":1400000}"#.to_owned());
+        let res = test::call_service(&app, get()).await;
+        assert_eq!(test::read_body(res).await, r#"{"4151":1400000}"#);
+    }
 }

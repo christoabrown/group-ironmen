@@ -747,8 +747,8 @@ ORDER BY GREATEST(
                 );
 
                 for _ in 1..5 {
-                    let uuid = uuid::Uuid::new_v4().hyphenated().to_string();
-                    let new_name = &uuid[..uuid.find("-").unwrap()];
+                    let uuid = crate::crypto::random_uuid_v4();
+                    let new_name = &uuid[..8];
                     tracing::info!("Trying new name '{}'", new_name);
                     if transaction
                         .execute(

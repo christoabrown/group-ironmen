@@ -1,12 +1,12 @@
 use crate::error::ApiError;
-use regex::Regex;
-use std::sync::LazyLock;
 
-static NAME_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("[^A-Za-z 0-9-_]").unwrap());
+/// Characters allowed in a group or member name.
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_')
+}
 
 pub fn valid_name(name: &str) -> bool {
-    let len = name.len();
-    (1..=16).contains(&len) && name.is_ascii() && !NAME_RE.is_match(name) && !name.trim().is_empty()
+    (1..=16).contains(&name.len()) && name.chars().all(is_name_char) && !name.trim().is_empty()
 }
 
 pub enum ArrayFormat {
@@ -102,5 +102,30 @@ mod valid_name_tests {
                 name
             );
         }
+    }
+
+    /// The exact set of allowed characters, as the old `[^A-Za-z 0-9-_]`
+    /// regex accepted it.
+    #[test]
+    fn allowed_characters() {
+        let allowed: String = (0u8..=127)
+            .map(char::from)
+            .filter(|&c| valid_name(&format!("a{c}")))
+            .collect();
+        assert_eq!(
+            allowed,
+            " -0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"
+        );
+    }
+
+    #[test]
+    fn rejects_non_ascii_and_bad_lengths() {
+        for name in ["é", "naïve", "名前", "a\u{0}", "abcdefghijklmnopq"] {
+            assert!(
+                !valid_name(name),
+                "{name:?} should have been an invalid name"
+            );
+        }
+        assert!(valid_name("abcdefghijklmnop"));
     }
 }

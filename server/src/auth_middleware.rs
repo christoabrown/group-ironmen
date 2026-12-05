@@ -264,7 +264,82 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::AuthenticationCache;
+    use super::{AuthenticateMiddlewareFactory, Authenticated, AuthenticationCache};
+    use actix_web::{http::StatusCode, test as atest, web, App, HttpResponse};
+    use std::sync::Arc;
+
+    async fn whoami(auth: Authenticated) -> HttpResponse {
+        HttpResponse::Ok().body(auth.group_id.to_string())
+    }
+
+    async fn open() -> HttpResponse {
+        HttpResponse::Ok().body("open")
+    }
+
+    /// Send `req` through the middleware. The app has no database pool, so a
+    /// cache miss fails with 500.
+    async fn call(
+        cache: Arc<AuthenticationCache>,
+        req: atest::TestRequest,
+    ) -> (StatusCode, String) {
+        let app = atest::init_service(
+            App::new().service(
+                web::scope("/api/group/{group_name}")
+                    .wrap(AuthenticateMiddlewareFactory::new(cache))
+                    .route("/whoami", web::get().to(whoami))
+                    .route("/open", web::get().to(open)),
+            ),
+        )
+        .await;
+        let res = atest::call_service(&app, req.to_request()).await;
+        let status = res.status();
+        let body = atest::read_body(res).await;
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[actix_web::test]
+    async fn cached_token_authenticates_request() {
+        let cache = Arc::new(AuthenticationCache::new());
+        cache.insert(
+            "ironmen",
+            crate::crypto::token_hash("secret-token", "ironmen"),
+            42,
+        );
+        let req = atest::TestRequest::get()
+            .uri("/api/group/ironmen/whoami")
+            .insert_header(("Authorization", "secret-token"));
+        assert_eq!(call(cache, req).await, (StatusCode::OK, "42".to_owned()));
+    }
+
+    #[actix_web::test]
+    async fn missing_authorization_is_rejected() {
+        let req = atest::TestRequest::get().uri("/api/group/ironmen/whoami");
+        let (status, body) = call(Arc::new(AuthenticationCache::new()), req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "Authorization header missing from request");
+    }
+
+    #[actix_web::test]
+    async fn cache_miss_without_database_is_server_error() {
+        let req = atest::TestRequest::get()
+            .uri("/api/group/ironmen/whoami")
+            .insert_header(("Authorization", "secret-token"));
+        let (status, _) = call(Arc::new(AuthenticationCache::new()), req).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[actix_web::test]
+    async fn placeholder_group_skips_authentication() {
+        let cache = Arc::new(AuthenticationCache::new());
+        let req = atest::TestRequest::get().uri("/api/group/_/open");
+        assert_eq!(
+            call(cache.clone(), req).await,
+            (StatusCode::OK, "open".to_owned())
+        );
+        // ...but an endpoint that needs the group still refuses it.
+        let req = atest::TestRequest::get().uri("/api/group/_/whoami");
+        assert_eq!(call(cache, req).await.0, StatusCode::UNAUTHORIZED);
+    }
 
     #[test]
     fn caches_successful_authentication_by_group_and_token_hash() {

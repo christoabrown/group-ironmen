@@ -30,6 +30,7 @@ use opentelemetry::{
     trace::{Status, TraceContextExt as _, TracerProvider as _},
     KeyValue,
 };
+use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider,
@@ -57,17 +58,22 @@ use tracing_subscriber::{
 };
 
 const SCOPE: &str = "group-ironmen";
+/// Timeout of each OTLP export request. Fixed: it is passed to the exporter
+/// builders (which makes opentelemetry-otlp ignore `OTEL_EXPORTER_OTLP_TIMEOUT`
+/// and `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_TIMEOUT`) and to the ureq
+/// client itself, so those environment variables have no effect.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Crates whose events must never be exported over OTLP: they run inside the
 /// exporter itself, so exporting them would feed back into the pipeline.
-const EXPORTER_TARGETS: [&str; 6] = [
+/// The exporter's HTTP client (ureq) needs no entry: it sends on the SDK's
+/// export threads, where telemetry is suppressed, so its events are dropped
+/// there while warnings from the app's own ureq calls are still exported.
+const EXPORTER_TARGETS: [&str; 4] = [
     "opentelemetry",
     "opentelemetry_sdk",
     "opentelemetry_otlp",
     "opentelemetry_http",
-    "reqwest",
-    "hyper_util",
 ];
 
 /// Target of spans that may start a trace; create them with [`root_span!`](crate::root_span!).
@@ -433,9 +439,51 @@ fn signal_endpoint(tc: &TelemetryConfig, signal: &str) -> String {
     format!("{}/v1/{}", tc.endpoint.trim_end_matches('/'), signal)
 }
 
+/// Largest OTLP response body read back; the collector's reply is tiny.
+const MAX_EXPORT_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The OTLP exporters' HTTP client. Blocking: each exporter calls it from its
+/// own background thread, never from the async runtime.
+#[derive(Debug, Clone)]
+struct UreqHttpClient {
+    agent: ureq::Agent,
+}
+
+impl UreqHttpClient {
+    fn new(timeout: Duration) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            // The exporter decides what to do with a failure status (retry
+            // or drop), so hand it the response instead of an error.
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        Self { agent }
+    }
+
+    fn send(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        let (parts, body) = request.into_parts();
+        let response = self.agent.run(Request::from_parts(parts, &body[..]))?;
+        let (parts, mut body) = response.into_parts();
+        let body = body
+            .with_config()
+            .limit(MAX_EXPORT_RESPONSE_BYTES)
+            .read_to_vec()?;
+        Ok(Response::from_parts(parts, Bytes::from(body)))
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpClient for UreqHttpClient {
+    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        self.send(request)
+    }
+}
+
 fn build_tracer_provider(tc: &TelemetryConfig, resource: Resource) -> Option<SdkTracerProvider> {
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
+        .with_http_client(UreqHttpClient::new(EXPORT_TIMEOUT))
         .with_endpoint(signal_endpoint(tc, "traces"))
         .with_headers(headers(tc))
         .with_timeout(EXPORT_TIMEOUT)
@@ -456,6 +504,7 @@ fn build_tracer_provider(tc: &TelemetryConfig, resource: Resource) -> Option<Sdk
 fn build_meter_provider(tc: &TelemetryConfig, resource: Resource) -> Option<SdkMeterProvider> {
     let exporter = opentelemetry_otlp::MetricExporter::builder()
         .with_http()
+        .with_http_client(UreqHttpClient::new(EXPORT_TIMEOUT))
         .with_endpoint(signal_endpoint(tc, "metrics"))
         .with_headers(headers(tc))
         .with_timeout(EXPORT_TIMEOUT)
@@ -488,6 +537,7 @@ fn build_logger_provider(tc: &TelemetryConfig, resource: Resource) -> Option<Sdk
     let headers = log_headers(tc);
     let exporter = opentelemetry_otlp::LogExporter::builder()
         .with_http()
+        .with_http_client(UreqHttpClient::new(EXPORT_TIMEOUT))
         .with_endpoint(signal_endpoint(tc, "logs"))
         .with_headers(headers)
         .with_timeout(EXPORT_TIMEOUT)
@@ -742,6 +792,108 @@ fn method_str(method: &actix_web::http::Method) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    /// Serve one HTTP/1.1 request on a local port with `respond`, returning
+    /// the endpoint and a handle yielding (request head, request body).
+    fn one_shot_server(
+        respond: &'static [u8],
+    ) -> (String, std::thread::JoinHandle<(String, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            writer.write_all(respond).unwrap();
+            (head, body)
+        });
+        (endpoint, handle)
+    }
+
+    fn export_request(endpoint: &str, body: &'static [u8]) -> Request<Bytes> {
+        Request::post(endpoint)
+            .header("content-type", "application/x-protobuf")
+            .header("authorization", "Basic abc")
+            .body(Bytes::from_static(body))
+            .unwrap()
+    }
+
+    #[test]
+    fn ureq_client_sends_request_and_returns_response() {
+        let (endpoint, server) =
+            one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nx-test: yes\r\n\r\nok");
+        let client = UreqHttpClient::new(Duration::from_secs(5));
+        let res = client
+            .send(export_request(&endpoint, b"\x0a\x01payload"))
+            .unwrap();
+
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["x-test"], "yes");
+        assert_eq!(res.body().as_ref(), b"ok");
+
+        let (head, body) = server.join().unwrap();
+        let head = head.to_ascii_lowercase();
+        assert!(head.starts_with("post /v1/traces http/1.1"), "{head}");
+        assert!(
+            head.contains("content-type: application/x-protobuf"),
+            "{head}"
+        );
+        assert!(head.contains("authorization: basic abc"), "{head}");
+        assert_eq!(body, b"\x0a\x01payload");
+    }
+
+    /// The exporter decides whether to retry from the status, so a failure
+    /// status must come back as a response, not an error.
+    #[test]
+    fn ureq_client_returns_error_statuses_as_responses() {
+        let (endpoint, server) = one_shot_server(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nRetry-After: 1\r\n\r\nbusy",
+        );
+        let client = UreqHttpClient::new(Duration::from_secs(5));
+        let res = client.send(export_request(&endpoint, b"x")).unwrap();
+        assert_eq!(res.status(), 503);
+        assert_eq!(res.headers()["retry-after"], "1");
+        assert_eq!(res.body().as_ref(), b"busy");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ureq_client_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+        // Accept the connection but never answer.
+        let _server = std::thread::spawn(move || {
+            let conn = listener.accept();
+            std::thread::sleep(Duration::from_secs(5));
+            drop(conn);
+        });
+        let client = UreqHttpClient::new(Duration::from_millis(200));
+        let started = Instant::now();
+        let res = client.send(export_request(&endpoint, b"x"));
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn exported_logs_match_this_crate_exactly() {
@@ -754,7 +906,14 @@ mod tests {
         assert!(!is_exported_log("serverless", Level::INFO, debug));
         // The exporter's own events are never exported.
         assert!(!is_exported_log("opentelemetry_sdk", Level::ERROR, debug));
-        assert!(!is_exported_log("reqwest::connect", Level::ERROR, debug));
+        // The app's own HTTP client warnings are exported; during export the
+        // SDK's suppressed context drops them instead.
+        assert!(is_exported_log(
+            "ureq::unversioned::transport",
+            Level::WARN,
+            debug
+        ));
+        assert!(!is_exported_log("rustls::conn", Level::INFO, debug));
     }
 
     #[test]

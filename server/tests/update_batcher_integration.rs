@@ -26,6 +26,11 @@ static TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 ///
 ///   cargo test
 async fn create_test_pool() -> Pool {
+    create_test_pool_with_max_size(None).await
+}
+
+/// [`create_test_pool`] limited to `max_size` connections.
+async fn create_test_pool_with_max_size(max_size: Option<usize>) -> Pool {
     let mut cfg = if let Ok(url) = env::var("TEST_DATABASE_URL") {
         let mut c = deadpool_postgres::Config::new();
         c.url = Some(url);
@@ -40,6 +45,9 @@ async fn create_test_pool() -> Pool {
     cfg.manager = Some(ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     });
+    if let Some(max_size) = max_size {
+        cfg.pool = Some(deadpool_postgres::PoolConfig::new(max_size));
+    }
 
     cfg.create_pool(None, NoTls)
         .expect("failed to create test pool")
@@ -1316,6 +1324,82 @@ async fn test_potion_storage_idempotent_resend() {
         ts1, ts2,
         "timestamp should not change when identical potion_storage is resent"
     );
+
+    drop(tx);
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Integration tests: chunk fan-out under a tight connection limit
+// ──────────────────────────────────────────────────────────────────────────
+
+/// With a 1-connection pool that the test is holding, the batch's first
+/// chunk must wait for a connection, and each later chunk must wait for the
+/// previous one to return it. Nothing may finish while the connection is
+/// held, and every chunk must be written once it is released.
+#[tokio::test]
+async fn test_many_chunks_with_small_pool() {
+    let _guard = TEST_MUTEX.lock().await;
+    let pool = create_test_pool().await;
+    let group_id = setup_test_group(&pool).await;
+
+    const EXTRA: u32 = 230; // 233 members -> 5 chunks of up to 50
+    let client = pool.get().await.expect("failed to get client");
+    let names: Vec<String> = (0..EXTRA).map(|i| format!("extra{i}")).collect();
+    client
+        .execute(
+            "INSERT INTO groupironman.members (group_id, member_name) SELECT $1, unnest($2::text[])",
+            &[&group_id, &names],
+        )
+        .await
+        .expect("failed to insert extra members");
+    drop(client);
+
+    let small_pool = create_test_pool_with_max_size(Some(1)).await;
+    let held = small_pool.get().await.expect("failed to get client");
+
+    let (tx, mut notify_rx) = spawn_worker(&small_pool);
+    let all_names: Vec<String> = ["alice", "bob", "carol"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(names.iter().cloned())
+        .collect();
+    for (i, name) in all_names.iter().enumerate() {
+        let mut m = make_member(Some(group_id), name);
+        m.stats = Some(vec![i as i32; 7]);
+        tx.send(m).await.unwrap();
+    }
+
+    // Well past the 50ms batch window: the flush has started and is stuck
+    // waiting for the held connection.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        notify_rx.try_recv().is_err(),
+        "batch must not finish while the only connection is held"
+    );
+    assert_eq!(small_pool.status().waiting, 1, "a chunk should be waiting");
+
+    drop(held);
+    notify_rx.recv().await.expect("worker should process batch");
+
+    let client = pool.get().await.expect("failed to get client");
+    let rows = client
+        .query(
+            "SELECT member_name, stats FROM groupironman.members WHERE group_id=$1 AND member_name <> '@SHARED'",
+            &[&group_id],
+        )
+        .await
+        .expect("failed to read members");
+    let stats: std::collections::HashMap<String, Option<Vec<i32>>> = rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get(1)))
+        .collect();
+    for (i, name) in all_names.iter().enumerate() {
+        assert_eq!(
+            stats.get(name.as_str()),
+            Some(&Some(vec![i as i32; 7])),
+            "member {name} should have been written"
+        );
+    }
 
     drop(tx);
 }
