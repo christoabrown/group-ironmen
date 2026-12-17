@@ -15,10 +15,10 @@ use tracing::Instrument;
 static BATCH_SIZE: usize = 5000;
 static CHUNK_SIZE: usize = 50;
 
-/// Number of columns per member update row. With 15 columns, the PostgreSQL
-/// parameter-count limit (65,535) allows a maximum chunk size of 65535 / 15 =
-/// 4369 rows when using the VALUES approach.
-const COLUMNS_PER_ROW: usize = 15;
+/// Number of columns per member update row. With 16 columns, the PostgreSQL
+/// parameter-count limit (65,535) allows a maximum chunk size of 65535 / 16 =
+/// 4095 rows when using the VALUES approach.
+const COLUMNS_PER_ROW: usize = 16;
 
 pub async fn background_worker(
     pool: Pool,
@@ -268,6 +268,9 @@ fn merge_group_member(older: &mut GroupMember, newer: &GroupMember) {
     if newer.potion_storage.is_some() {
         older.potion_storage = newer.potion_storage.clone();
     }
+    if newer.playtime.is_some() {
+        older.playtime = newer.playtime;
+    }
 
     if let Some(newer_deposited) = &newer.deposited {
         match &older.deposited {
@@ -334,7 +337,7 @@ fn build_values_statement(size: usize) -> String {
         .map(|row| {
             let offset = row * COLUMNS_PER_ROW;
             format!(
-                "(${}::int8,${}::text,${}::int4[],${}::int4[],${}::int4[],${}::bytea,${}::int4[],${}::int4[],${}::int4[],${}::int4[],${}::text,${}::int4[],${}::int4[],${}::int4[],${}::int4[])",
+                "(${}::int8,${}::text,${}::int4[],${}::int4[],${}::int4[],${}::bytea,${}::int4[],${}::int4[],${}::int4[],${}::int4[],${}::text,${}::int4[],${}::int4[],${}::int4[],${}::int4[],${}::int8)",
                 offset + 1,
                 offset + 2,
                 offset + 3,
@@ -350,6 +353,7 @@ fn build_values_statement(size: usize) -> String {
                 offset + 13,
                 offset + 14,
                 offset + 15,
+                offset + 16,
             )
         })
         .collect::<Vec<_>>()
@@ -370,11 +374,12 @@ UPDATE groupironman.members AS a SET
   seed_vault = COALESCE(b.seed_vault, a.seed_vault),
   diary_vars = COALESCE(b.diary_vars, a.diary_vars),
   collection_log = COALESCE(b.collection_log, a.collection_log),
-  potion_storage = COALESCE(b.potion_storage, a.potion_storage)
+  potion_storage = COALESCE(b.potion_storage, a.potion_storage),
+  playtime_seconds = COALESCE(b.playtime, a.playtime_seconds)
 FROM (VALUES {values}) AS b(
   group_id, member_name, stats, coordinates, skills, quests, inventory,
   equipment, bank, rune_pouch, interacting, seed_vault, diary_vars, collection_log,
-  potion_storage
+  potion_storage, playtime
 )
 WHERE a.group_id = b.group_id AND a.member_name = b.member_name::citext
 "#
@@ -483,6 +488,7 @@ async fn execute_member_update<C: deadpool_postgres::GenericClient>(
         params.push(&member_data.diary_vars);
         params.push(&member_data.collection_log_v2);
         params.push(&member_data.potion_storage);
+        params.push(&member_data.playtime);
     }
     client.execute(stmt, &params).await?;
     Ok(())
@@ -620,6 +626,7 @@ mod tests {
             diary_vars: None,
             collection_log_v2: None,
             potion_storage: None,
+            playtime: None,
             last_updated: None,
         }
     }

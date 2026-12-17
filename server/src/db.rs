@@ -267,7 +267,8 @@ CASE WHEN interacting_last_update >= $1::TIMESTAMPTZ THEN interacting ELSE NULL 
 CASE WHEN seed_vault_last_update >= $1::TIMESTAMPTZ THEN seed_vault ELSE NULL END as seed_vault,
 CASE WHEN diary_vars_last_update >= $1::TIMESTAMPTZ THEN diary_vars ELSE NULL END as diary_vars,
 CASE WHEN collection_log_last_update >= $1::TIMESTAMPTZ THEN collection_log ELSE NULL END as collection_log,
-CASE WHEN potion_storage_last_update >= $1::TIMESTAMPTZ THEN potion_storage ELSE NULL END as potion_storage
+CASE WHEN potion_storage_last_update >= $1::TIMESTAMPTZ THEN potion_storage ELSE NULL END as potion_storage,
+playtime_seconds
 FROM groupironman.members WHERE group_id=$2
 "#,
             )
@@ -300,6 +301,7 @@ FROM groupironman.members WHERE group_id=$2
                 deposited: Option::None,
                 collection_log_v2: row.try_get("collection_log").ok(),
                 potion_storage: row.try_get("potion_storage").ok(),
+                playtime: row.try_get("playtime_seconds").ok(),
             };
             result.push(group_member);
         }
@@ -920,6 +922,27 @@ ADD COLUMN IF NOT EXISTS potion_storage INTEGER[]
         create_timestamp_trigger(&transaction, "potion_storage").await?;
 
         commit_migration(&transaction, "add_potion_storage").await?;
+        transaction.commit().await?;
+    }
+
+    if !has_migration_run(client, "add_playtime").await? {
+        let transaction = client.transaction().await?;
+        // playtime_seconds holds the account's total playtime in seconds, as
+        // reported by the tracker plugin from the game's own account-summary
+        // value (the same total shown in the Character Summary panel, which
+        // includes time played on mobile and other clients). The plugin only
+        // sends it when it changes, so updates overwrite rather than accumulate.
+        transaction
+            .execute(
+                r#"
+ALTER TABLE groupironman.members
+ADD COLUMN IF NOT EXISTS playtime_seconds BIGINT NOT NULL DEFAULT 0
+"#,
+                &[],
+            )
+            .await?;
+
+        commit_migration(&transaction, "add_playtime").await?;
         transaction.commit().await?;
     }
 

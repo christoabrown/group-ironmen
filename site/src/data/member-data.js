@@ -48,6 +48,13 @@ const parsedFieldMappings = [
     publishValueKey: "collectionLog",
     updatedAttribute: "collection_log_v2",
   },
+  {
+    sourceKey: "playtime",
+    targetKey: "playtime",
+    parser: (value) => value,
+    publishKey: "playtime",
+    updatedAttribute: "playtime",
+  },
 ];
 
 const itemFieldMappings = [
