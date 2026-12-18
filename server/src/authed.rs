@@ -188,6 +188,12 @@ pub async fn update_group_member(
         400,
         ArrayFormat::ItemPairs,
     )?;
+    if let Some(playtime) = group_member_inner.playtime {
+        if playtime < 0 {
+            return Ok(HttpResponse::BadRequest()
+                .body("playtime must not be negative"));
+        }
+    }
 
     match sender.send(group_member_inner).await {
         Ok(_) => Ok(HttpResponse::Ok().finish()),

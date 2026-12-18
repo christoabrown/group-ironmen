@@ -148,6 +148,7 @@ fn make_member(group_id: Option<i64>, name: &str) -> GroupMember {
         diary_vars: None,
         collection_log_v2: None,
         potion_storage: None,
+        playtime: None,
         last_updated: None,
     }
 }

@@ -1,4 +1,5 @@
 import { BaseElement } from "../base-element/base-element";
+import { utility } from "../utility";
 
 export class PlayerStats extends BaseElement {
   constructor() {
@@ -7,6 +8,7 @@ export class PlayerStats extends BaseElement {
     this.prayer = { current: 1, max: 1 };
     this.energy = { current: 1, max: 1 };
     this.world = 301;
+    this.playtime = undefined;
   }
 
   html() {
@@ -22,10 +24,13 @@ export class PlayerStats extends BaseElement {
     this.hitpointsBar = this.querySelector(".player-stats__hitpoints-bar");
     this.prayerBar = this.querySelector(".player-stats__prayer-bar");
     this.energyBar = this.querySelector(".player-stats__energy-bar");
+    this.playtimeEl = this.querySelector(".player-stats__playtime-value");
 
     this.subscribe(`stats:${this.playerName}`, this.handleUpdatedStats.bind(this));
     this.subscribe(`inactive:${this.playerName}`, this.handleWentInactive.bind(this));
     this.subscribe(`active:${this.playerName}`, this.handleWentActive.bind(this));
+    this.subscribe(`playtime:${this.playerName}`, this.handleUpdatedPlaytime.bind(this));
+    this.updatePlaytime();
   }
 
   disconnectedCallback() {
@@ -35,6 +40,21 @@ export class PlayerStats extends BaseElement {
   handleUpdatedStats(stats, member) {
     this.updateStatBars(stats);
     this.updateWorld(stats.world, member.inactive, member.lastUpdated);
+  }
+
+  handleUpdatedPlaytime(playtime) {
+    if (this.playtime === playtime) return;
+    this.playtime = playtime;
+    this.updatePlaytime();
+  }
+
+  updatePlaytime() {
+    if (!this.playtimeEl) return;
+    const formatted = utility.formatPlaytime(this.playtime);
+    const text = formatted || "--";
+    if (this.playtimeEl.innerText !== text) {
+      this.playtimeEl.innerText = text;
+    }
   }
 
   handleWentInactive(inactive, member) {
