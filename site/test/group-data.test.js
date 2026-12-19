@@ -3,6 +3,7 @@ import { GroupData } from "../src/data/group-data";
 import { SkillName } from "../src/data/skill";
 import { Quest } from "../src/data/quest";
 import { Item } from "../src/data/item";
+import { FarmingSeeds } from "../src/data/farming-seeds";
 import { pubsub } from "../src/data/pubsub";
 
 describe("group-data", () => {
@@ -69,6 +70,75 @@ describe("group-data", () => {
     expect(data.groupItems[1].visible).toBe(false);
     expect(data.groupItems[2].visible).toBe(true);
     expect(data.groupItems[4151].visible).toBe(false);
+  });
+
+  describe("farming seeds filter", () => {
+    beforeEach(() => {
+      FarmingSeeds.itemIds = new Set([5318, 5309]);
+      Item.itemDetails = {
+        5318: { id: 5318, name: "Potato seed", highalch: 1 },
+        5309: { id: 5309, name: "Acorn", highalch: 0 },
+        4151: { id: 4151, name: "Abyssal whip", highalch: 100 },
+      };
+      Item.gePrices = {};
+      pubsub.unpublishAll();
+    });
+
+    it("hides all items except farming seeds when enabled", () => {
+      const data = new GroupData();
+      data.groupItems = {
+        5318: { id: 5318, name: "Potato seed", quantities: { Alice: 1 }, visible: true },
+        5309: { id: 5309, name: "Acorn", quantities: { Alice: 1 }, visible: true },
+        4151: { id: 4151, name: "Abyssal whip", quantities: { Alice: 1 }, visible: true },
+      };
+
+      data.applyFarmingSeedsFilter(true);
+
+      expect(data.groupItems[5318].visible).toBe(true);
+      expect(data.groupItems[5309].visible).toBe(true);
+      expect(data.groupItems[4151].visible).toBe(false);
+    });
+
+    it("shows all items again when disabled", () => {
+      const data = new GroupData();
+      data.groupItems = {
+        5318: { id: 5318, name: "Potato seed", quantities: { Alice: 1 }, visible: false },
+        4151: { id: 4151, name: "Abyssal whip", quantities: { Alice: 1 }, visible: false },
+      };
+
+      data.applyFarmingSeedsFilter(true);
+      data.applyFarmingSeedsFilter(false);
+
+      expect(data.groupItems[5318].visible).toBe(true);
+      expect(data.groupItems[4151].visible).toBe(true);
+    });
+
+    it("combines with the text filter", () => {
+      const data = new GroupData();
+      data.groupItems = {
+        5318: { id: 5318, name: "Potato seed", quantities: { Alice: 1 }, visible: true },
+        5309: { id: 5309, name: "Acorn", quantities: { Alice: 1 }, visible: true },
+        4151: { id: 4151, name: "Abyssal whip", quantities: { Alice: 1 }, visible: true },
+      };
+
+      data.applyFarmingSeedsFilter(true);
+      data.applyTextFilter("acorn");
+
+      expect(data.groupItems[5318].visible).toBe(false);
+      expect(data.groupItems[5309].visible).toBe(true);
+      expect(data.groupItems[4151].visible).toBe(false);
+    });
+
+    it("applies to newly updated items", () => {
+      const data = new GroupData();
+      data.applyFarmingSeedsFilter(true);
+      data.update([
+        { name: "Alice", inventory: [5318, 1, 4151, 1] },
+      ]);
+
+      expect(data.groupItems[5318].visible).toBe(true);
+      expect(data.groupItems[4151].visible).toBe(false);
+    });
   });
 
   describe("potion storage", () => {

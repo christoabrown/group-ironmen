@@ -1,0 +1,55 @@
+name: Update Farming Seeds
+
+on:
+  schedule:
+    # Daily at 06:17 UTC
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Regenerate farming_seeds.json
+        run: node scripts/update-farming-seeds.js
+
+      - name: Check for changes
+        id: diff
+        run: |
+          if git diff --quiet -- public/data/farming_seeds.json; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update pull request
+        if: steps.diff.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: farming-seeds-update
+          delete-branch: true
+          commit-message: 'chore: update farming seeds from wiki'
+          title: 'chore: update farming seeds from wiki'
+          body: |
+            Automated daily refresh of `site/public/data/farming_seeds.json` from the [OSRS wiki Seeds page](https://oldschool.runescape.wiki/w/Seeds).
+          labels: cache-update

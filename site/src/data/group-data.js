@@ -3,6 +3,7 @@ import { MemberData, memberInventoryFields } from "./member-data";
 import { Item } from "./item";
 import { SkillName } from "./skill";
 import { QuestState, Quest } from "./quest";
+import { FarmingSeeds } from "./farming-seeds";
 import { utility } from "../utility";
 
 export class GroupData {
@@ -13,6 +14,7 @@ export class GroupData {
     this.textFilter = "";
     this.textFilters = [""];
     this.playerFilter = "@ALL";
+    this.farmingSeedsOnly = false;
   }
 
   update(groupData) {
@@ -86,7 +88,12 @@ export class GroupData {
           this.groupItems[item.id] = groupItem;
 
           if (applyFilter) {
-            groupItem.visible = this.shouldItemBeVisible(groupItem, this.textFilters, this.playerFilter);
+            groupItem.visible = this.shouldItemBeVisible(
+              groupItem,
+              this.textFilters,
+              this.playerFilter,
+              this.farmingSeedsOnly
+            );
           }
 
           pubsub.publish(`item-update:${item.id}`, groupItem);
@@ -163,15 +170,23 @@ export class GroupData {
     return playerFilter === "@ALL" || item.quantities[playerFilter] === undefined || item.quantities[playerFilter] > 0;
   }
 
-  shouldItemBeVisible(item, textFilters, playerFilter) {
-    if (!item || !item.quantities) return false;
-
-    return this.passesTextFilter(item, textFilters) && this.passesPlayerFilter(item, playerFilter);
+  passesFarmingSeedsFilter(item, farmingSeedsOnly) {
+    return !farmingSeedsOnly || FarmingSeeds.isFarmingSeed(item.id);
   }
 
-  applyVisibilityAllItems(textFilters, playerFilter) {
+  shouldItemBeVisible(item, textFilters, playerFilter, farmingSeedsOnly) {
+    if (!item || !item.quantities) return false;
+
+    return (
+      this.passesTextFilter(item, textFilters) &&
+      this.passesPlayerFilter(item, playerFilter) &&
+      this.passesFarmingSeedsFilter(item, farmingSeedsOnly)
+    );
+  }
+
+  applyVisibilityAllItems(textFilters, playerFilter, farmingSeedsOnly) {
     for (const item of [...Object.values(this.groupItems), ...Object.values(this.potionStorageItems)]) {
-      item.visible = this.shouldItemBeVisible(item, textFilters, playerFilter);
+      item.visible = this.shouldItemBeVisible(item, textFilters, playerFilter, farmingSeedsOnly);
     }
   }
 
@@ -179,12 +194,17 @@ export class GroupData {
     this.textFilter = textFilter || "";
     const textFilters = this.convertFilterToFilterList(textFilter);
     this.textFilters = textFilters;
-    this.applyVisibilityAllItems(textFilters, this.playerFilter);
+    this.applyVisibilityAllItems(textFilters, this.playerFilter, this.farmingSeedsOnly);
   }
 
   applyPlayerFilter(playerFilter) {
     this.playerFilter = playerFilter;
-    this.applyVisibilityAllItems(this.textFilters, playerFilter);
+    this.applyVisibilityAllItems(this.textFilters, playerFilter, this.farmingSeedsOnly);
+  }
+
+  applyFarmingSeedsFilter(farmingSeedsOnly) {
+    this.farmingSeedsOnly = farmingSeedsOnly;
+    this.applyVisibilityAllItems(this.textFilters, this.playerFilter, farmingSeedsOnly);
   }
 
   itemQuantities(itemId) {
@@ -244,7 +264,7 @@ export class GroupData {
 
     let changed = false;
     for (const item of Object.values(newItems)) {
-      item.visible = this.shouldItemBeVisible(item, this.textFilters, this.playerFilter);
+      item.visible = this.shouldItemBeVisible(item, this.textFilters, this.playerFilter, this.farmingSeedsOnly);
       const previous = this.potionStorageItems[item.id];
       if (!this.quantitiesEqual(previous?.quantities, item.quantities)) {
         pubsub.publish(`potion-storage-item-update:${item.id}`, item);

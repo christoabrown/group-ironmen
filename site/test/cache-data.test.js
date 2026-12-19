@@ -20,7 +20,7 @@ function expectNumericKeys(obj) {
   }
 }
 
-let itemData, questData, collectionLog, collectionLogDuplicates, mapData, mapIcons, mapLabels;
+let itemData, questData, collectionLog, collectionLogDuplicates, mapData, mapIcons, mapLabels, farmingSeeds;
 
 beforeAll(() => {
   itemData = loadJson("item_data.json");
@@ -30,6 +30,7 @@ beforeAll(() => {
   mapData = loadJson("map.json");
   mapIcons = loadJson("map_icons.json");
   mapLabels = loadJson("map_labels.json");
+  farmingSeeds = loadJson("farming_seeds.json");
 });
 
 describe("cache data validation", () => {
@@ -214,6 +215,38 @@ describe("cache data validation", () => {
           expect(itemData[String(id)]).toBeDefined();
         }
       }
+    });
+  });
+
+  describe("farming_seeds.json", () => {
+    it("is valid JSON with source and updated fields", () => {
+      expect(farmingSeeds).toBeDefined();
+      expect(typeof farmingSeeds.source).toBe("string");
+      expect(farmingSeeds.source).toContain("oldschool.runescape.wiki");
+      expect(farmingSeeds.updated).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    });
+
+    it("has > 50 farming seed item ids", () => {
+      expect(Array.isArray(farmingSeeds.itemIds)).toBe(true);
+      expect(farmingSeeds.itemIds.length).toBeGreaterThan(50);
+    });
+
+    it("all item ids are positive integers", () => {
+      for (const id of farmingSeeds.itemIds) {
+        expect(Number.isInteger(id)).toBe(true);
+        expect(id).toBeGreaterThan(0);
+      }
+    });
+
+    it("all item ids exist in item_data", () => {
+      for (const id of farmingSeeds.itemIds) {
+        expect(itemData[String(id)]).toBeDefined();
+      }
+    });
+
+    it("contains known farming seeds", () => {
+      expect(farmingSeeds.itemIds).toContain(5318); // Potato seed
+      expect(farmingSeeds.itemIds).toContain(5309); // Acorn
     });
   });
 
