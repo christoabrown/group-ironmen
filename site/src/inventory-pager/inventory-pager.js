@@ -22,14 +22,17 @@ export class InventoryPager extends BaseElement {
     this.showIndividualPricesInput = document.querySelector("#items-page__individual-items");
     this.showIndividualPrices = this.showIndividualPricesInput.checked;
     this.playerFilter = document.querySelector(".items-page__player-filter");
+    this.farmingSeedsFilter = document.querySelector(".items-page__farming-seeds-filter");
     this.eventListener(this.searchElement, "input", this.handleSearch.bind(this));
     this.eventListener(this.sortTarget, "change", this.handleSortChange.bind(this));
     this.eventListener(this, "click", this.handleClick.bind(this));
     this.eventListener(this.showIndividualPricesInput, "change", this.handleIndividualPricesChange.bind(this));
     this.eventListener(this.playerFilter, "change", this.handlePlayerFilterChange.bind(this));
+    this.eventListener(this.farmingSeedsFilter, "change", this.handleFarmingSeedsFilterChange.bind(this));
     this.subscribe("items-updated", this.handleUpdatedItems.bind(this));
 
     this.searchElement.searchInput.value = groupData.textFilter;
+    this.farmingSeedsFilter.value = groupData.farmingSeedsOnly ? "farming-seeds" : "all";
   }
 
   /* eslint-disable no-unused-vars */
@@ -54,6 +57,13 @@ export class InventoryPager extends BaseElement {
   handlePlayerFilterChange() {
     const player = this.playerFilter.value;
     groupData.applyPlayerFilter(player);
+    this.maybeRenderPage(this.currentPage, true);
+    this.render();
+  }
+
+  handleFarmingSeedsFilterChange() {
+    const farmingSeedsOnly = this.farmingSeedsFilter.value === "farming-seeds";
+    groupData.applyFarmingSeedsFilter(farmingSeedsOnly);
     this.maybeRenderPage(this.currentPage, true);
     this.render();
   }

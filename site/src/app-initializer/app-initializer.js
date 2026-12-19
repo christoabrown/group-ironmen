@@ -1,6 +1,7 @@
 import { BaseElement } from "../base-element/base-element";
 import { Item } from "../data/item";
 import { Quest } from "../data/quest";
+import { FarmingSeeds } from "../data/farming-seeds";
 import { api } from "../data/api";
 import { storage } from "../data/storage";
 import { pubsub } from "../data/pubsub";
@@ -39,7 +40,13 @@ export class AppInitializer extends BaseElement {
   async initializeApp() {
     this.cleanup();
     loadingScreenManager.showLoadingScreen();
-    await Promise.all([Item.loadItems(), Item.loadGePrices(), Quest.loadQuests(), AchievementDiary.loadDiaries()]);
+    await Promise.all([
+      Item.loadItems(),
+      Item.loadGePrices(),
+      Quest.loadQuests(),
+      AchievementDiary.loadDiaries(),
+      FarmingSeeds.loadFarmingSeeds(),
+    ]);
     const group = storage.getGroup();
 
     // Make sure this component is still connected after loading the above. We don't want to start
